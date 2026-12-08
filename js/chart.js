@@ -95,11 +95,13 @@ export function lineChart(points, { unit = 'kg', decimals = 1 } = {}) {
     const [x, y] = coords[i];
     cross.setAttribute('x1', x); cross.setAttribute('x2', x); cross.setAttribute('visibility', 'visible');
     focus.setAttribute('cx', x); focus.setAttribute('cy', y); focus.setAttribute('visibility', 'visible');
-    tip.replaceChildren(
+    // replaceChildren() stringifies null/false ("null" in the UI), so only pass real nodes.
+    tip.replaceChildren(...[
       h('b', null, fmtVal(p.y)),
       h('span', null, ` · ${fmtTipDate.format(new Date(p.x))}`),
       p.detail ? h('div', { class: 'small muted' }, p.detail) : null,
-      p.badge ? h('div', { class: 'chart-badge' }, p.badge) : null);
+      p.badge ? h('div', { class: 'chart-badge' }, p.badge) : null,
+    ].filter(Boolean));
   };
   const nearest = (evt) => {
     const r = svg.getBoundingClientRect();

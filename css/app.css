@@ -141,6 +141,8 @@ h3 { font-size: 13px; margin: 18px 0 8px; color: var(--muted); text-transform: u
   color: var(--text); text-align: center; font-size: 28px; font-weight: 800; font-variant-numeric: tabular-nums; padding: 0 34px;
 }
 .stepper .unit { position: absolute; right: 12px; top: 50%; transform: translateY(-50%); color: var(--muted); font-size: 15px; pointer-events: none; }
+.stepper .up-hint { position: absolute; left: 8px; top: 50%; transform: translateY(-50%); height: 32px; width: auto; padding: 0 9px; border-radius: 16px; border: 1px solid var(--accent); background: transparent; color: var(--accent); font-size: 14px; font-weight: 700; font-variant-numeric: tabular-nums; }
+.stepper input.has-up { padding-left: 74px; }
 .log-btn { margin-top: 12px; width: 100%; min-height: 62px; border-radius: 14px; border: 0; background: var(--accent); color: var(--accent-ink); font-size: 21px; font-weight: 800; cursor: pointer; }
 .log-btn:active { transform: scale(.985); }
 
