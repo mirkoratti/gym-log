@@ -423,6 +423,13 @@ document.addEventListener('visibilitychange', () => { if (!document.hidden) requ
 // iOS «shake to undo»: re-assigning the value clears the field's undo stack, so shaking the phone shows nothing.
 const clearUndo = (e) => { const el = e.target; if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) el.value = el.value; };
 document.addEventListener('focusout', clearUndo);
+// iOS: opening the keyboard scrolls the page to reveal the field and, once it closes, can leave the
+// (fixed) layout shifted so taps land on the wrong buttons. Put the page back at 0 when the keyboard goes away.
+const isField = (el) => el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement;
+const resetViewport = () => { if (!isField(document.activeElement)) window.scrollTo(0, 0); };
+document.addEventListener('focusout', () => { [0, 100, 300, 600].forEach((ms) => setTimeout(resetViewport, ms)); });
+window.visualViewport?.addEventListener('resize', resetViewport);
+window.visualViewport?.addEventListener('scroll', () => { if (!isField(document.activeElement) && window.visualViewport.offsetTop) resetViewport(); });
 document.addEventListener('change', clearUndo);
 document.addEventListener('pointerdown', () => { if (wantWake && !wakeLock) requestWake(); }, { passive: true });
 
@@ -574,7 +581,7 @@ function prefill(sess, ex, today, last, sugg) {
     // Higher suggested weight: keep last time's weight/reps as the default and offer the
     // new one as a tappable hint in the weight field (see sessionPanel).
     if (s.kind === 'work' && s.action === 'up' && s.from && !sameW(s.from.weight, s.weight)) {
-      return { kind: s.kind, weight: s.from.weight, reps: s.from.reps, up: { weight: s.weight, reps: s.reps } };
+      return { kind: s.kind, weight: s.from.weight, reps: s.from.reps, base: { weight: s.from.weight, reps: s.from.reps }, up: { weight: s.weight, reps: s.reps } };
     }
     return { kind: s.kind, weight: s.weight, reps: s.reps };
   }
@@ -648,21 +655,27 @@ function sessionPanel(sess, idx, ex, today, done) {
     type: 'text', inputmode: 'decimal', value: draft.weight == null ? '' : fmtW(draft.weight), placeholder: '0',
     'aria-label': 'Peso in kg', oninput: (e) => { draft.weight = parseNum(e.target.value); syncUp(); },
   });
-  // Hint with the suggested higher weight; tap to apply it (weight + its reps).
+  // Hint with the suggested higher weight; tap to apply it. Reps follow the weight: the suggested
+  // reps when the weight is the suggested one, last time's reps when it is back to last time's weight.
   const up = draft.up;
   const upBtn = up ? h('button', {
     class: 'up-hint', 'aria-label': `Usa il peso suggerito ${fmtW(up.weight)} kg`,
-    onclick: () => {
-      draft.weight = up.weight; draft.reps = up.reps;
-      wInput.value = fmtW(up.weight); rInput.value = up.reps; syncUp();
-    },
+    onclick: () => { draft.weight = up.weight; wInput.value = fmtW(up.weight); syncUp(); },
   }, `→ ${fmtW(up.weight)}`) : null;
-  function syncUp() { if (upBtn) upBtn.style.display = sameW(draft.weight ?? 0, up.weight) ? 'none' : ''; }
-  if (draft.up) wInput.classList.add('has-up');
+  function syncUp() {
+    if (!up) return;
+    const w = draft.weight ?? 0;
+    const target = sameW(w, up.weight) ? up : sameW(w, draft.base.weight) ? draft.base : null;
+    if (target && draft.reps !== target.reps) { draft.reps = target.reps; rInput.value = target.reps; }
+    const hidden = sameW(w, up.weight);
+    upBtn.style.display = hidden ? 'none' : '';
+    wInput.classList.toggle('has-up', !hidden);   // text re-centres once the hint is gone
+  }
   const rInput = h('input', {
     type: 'text', inputmode: 'numeric', value: draft.reps ?? '', placeholder: '0',
     'aria-label': 'Ripetizioni', oninput: (e) => { draft.reps = parseNum(e.target.value); },
   });
+  if (up) syncUp();
   const step = (field, delta, input) => {
     const cur = draft[field] ?? 0;
     const next = Math.max(0, Math.round((cur + delta) * 100) / 100);
