@@ -571,6 +571,11 @@ function prefill(sess, ex, today, last, sugg) {
   const ni = nextIndex(ex, sugg, today);
   if (sugg && sugg[ni]) {
     const s = sugg[ni];
+    // Higher suggested weight: keep last time's weight/reps as the default and offer the
+    // new one as a tappable hint in the weight field (see sessionPanel).
+    if (s.kind === 'work' && s.action === 'up' && s.from && !sameW(s.from.weight, s.weight)) {
+      return { kind: s.kind, weight: s.from.weight, reps: s.from.reps, up: { weight: s.weight, reps: s.reps } };
+    }
     return { kind: s.kind, weight: s.weight, reps: s.reps };
   }
   if (!isTB(ex) && last && last.sets[n]) {
@@ -641,8 +646,19 @@ function sessionPanel(sess, idx, ex, today, done) {
   const inc = ex.increment || DEFAULT_EX.increment;
   const wInput = h('input', {
     type: 'text', inputmode: 'decimal', value: draft.weight == null ? '' : fmtW(draft.weight), placeholder: '0',
-    'aria-label': 'Peso in kg', oninput: (e) => { draft.weight = parseNum(e.target.value); },
+    'aria-label': 'Peso in kg', oninput: (e) => { draft.weight = parseNum(e.target.value); syncUp(); },
   });
+  // Hint with the suggested higher weight; tap to apply it (weight + its reps).
+  const up = draft.up;
+  const upBtn = up ? h('button', {
+    class: 'up-hint', 'aria-label': `Usa il peso suggerito ${fmtW(up.weight)} kg`,
+    onclick: () => {
+      draft.weight = up.weight; draft.reps = up.reps;
+      wInput.value = fmtW(up.weight); rInput.value = up.reps; syncUp();
+    },
+  }, `→ ${fmtW(up.weight)}`) : null;
+  function syncUp() { if (upBtn) upBtn.style.display = sameW(draft.weight ?? 0, up.weight) ? 'none' : ''; }
+  if (draft.up) wInput.classList.add('has-up');
   const rInput = h('input', {
     type: 'text', inputmode: 'numeric', value: draft.reps ?? '', placeholder: '0',
     'aria-label': 'Ripetizioni', oninput: (e) => { draft.reps = parseNum(e.target.value); },
@@ -652,6 +668,7 @@ function sessionPanel(sess, idx, ex, today, done) {
     const next = Math.max(0, Math.round((cur + delta) * 100) / 100);
     draft[field] = next;
     input.value = fmtW(next);
+    if (field === 'weight') syncUp();
   };
   const isLast = idx >= sess.items.length - 1;
   const move = async (d) => {
@@ -669,7 +686,7 @@ function sessionPanel(sess, idx, ex, today, done) {
       h('button', { class: 'btn', disabled: isLast, 'aria-label': 'Esercizio successivo', onclick: () => move(1) }, '›')),
     h('div', { class: 'stepper' },
       h('button', { onclick: () => step('weight', -inc, wInput), 'aria-label': `meno ${inc} kg` }, '−'),
-      h('div', { class: 'field' }, wInput, h('span', { class: 'unit' }, 'kg')),
+      h('div', { class: 'field' }, wInput, upBtn, h('span', { class: 'unit' }, 'kg')),
       h('button', { onclick: () => step('weight', inc, wInput), 'aria-label': `più ${inc} kg` }, '+')),
     h('div', { class: 'stepper' },
       h('button', { onclick: () => step('reps', -1, rInput), 'aria-label': 'meno una ripetizione' }, '−'),
