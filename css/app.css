@@ -325,3 +325,60 @@ h3.ex-h { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; }
 .legend-swatch { display: inline-block; width: 16px; height: 10px; border-radius: 3px; background: rgba(200,240,74,.25); }
 .legend-tick { display: inline-block; width: 2px; height: 12px; background: var(--text); opacity: .7; margin: 0 7px; }
 .chart-legend > .legend-tick:first-child { margin-top: 4px; }
+
+/* ---------- v1.7: Panoramica (computer e iPad) ---------- */
+.tabbar a.wide-only { display: none; }
+@media (min-width: 768px) and (min-height: 600px) { .tabbar a.wide-only { display: block; } }
+body.in-overview #app { max-width: 1280px; padding-left: 24px; padding-right: 24px; }
+body.in-overview { -webkit-user-select: text; user-select: text; }
+body.in-overview .card { margin: 0 0 14px; min-width: 0; }
+body.in-overview h2 { font-size: 18px; margin: 0 0 6px; }
+body.in-overview p.small { margin: 0 0 10px; }
+.ov-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; margin-bottom: 8px; }
+.ov-head h1, body.in-overview .ov-head h2 { margin: 0; }
+.ov-head h2 { flex: 1; }
+.ov-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 460px), 1fr)); gap: 0 14px; align-items: start; }
+.ov-col { min-width: 0; }
+.ov-tag { display: inline-block; padding: 3px 9px; border-radius: 7px; font-size: 13px; font-weight: 700; white-space: nowrap; background: var(--surface-2); color: #c3cbe0; }
+.ov-tag.good { background: rgba(200,240,74,.16); color: var(--accent); }
+.ov-tag.warn { background: rgba(245,196,81,.16); color: var(--note); }
+.ov-tag.bad { background: rgba(255,107,107,.16); color: #ff8f8f; }
+.ov-prio { list-style: none; margin: 0; padding: 0; }
+.ov-prio li { display: flex; align-items: flex-start; gap: 14px; padding: 10px 0; border-top: 1px solid var(--line); }
+.ov-prio li:first-child { border-top: 0; }
+.ov-prio .ov-tag { flex: 0 0 86px; text-align: center; }
+.ov-mus, .ov-table { width: 100%; border-collapse: collapse; font-size: 15px; font-variant-numeric: tabular-nums; }
+.ov-mus th, .ov-table th, .ov-mus td, .ov-table td { text-align: left; padding: 7px 10px 7px 0; font-weight: 400; vertical-align: middle; }
+.ov-mus thead th, .ov-table thead th { color: var(--muted); font-size: 13px; }
+.ov-mus td:not(.ov-barcell), .ov-mus thead th:nth-child(n+3) { text-align: right; width: 66px; }
+.ov-mus tbody th { white-space: nowrap; }
+.ov-barcell { width: 45%; }
+.ov-bar { display: flex; height: 12px; border-radius: 4px; overflow: hidden; background: var(--surface-2); }
+.ov-bar i { background: var(--accent); }
+.ov-bar i.ind { background: rgba(200,240,74,.35); }
+.ov-cal { display: grid; gap: 4px; align-items: center; margin-bottom: 4px; font-size: 15px; }
+.ov-wk { font-size: 11px; color: var(--muted); text-align: center; }
+.ov-cell { height: 32px; display: flex; align-items: center; justify-content: center; border-radius: 6px; background: var(--surface-2); color: var(--muted); font-size: 13px; }
+.ov-cell.on { background: var(--accent); color: var(--accent-ink); font-weight: 700; }
+.ov-cell.open { background: none; border: 1px dashed var(--line); }
+.ov-scroll { overflow-x: auto; }
+.ov-ex { min-width: 680px; }
+.ov-ex tbody tr, .ov-table tbody tr { border-top: 1px solid var(--line); }
+.ov-ex tbody th { font-weight: 600; }
+.ov-ex tbody th .small { font-weight: 400; }
+.ov-note { font-size: 14px; font-weight: 400; color: var(--note); }
+.ov-warn { color: var(--note); }
+.ov-spark { display: block; overflow: visible; }
+.ov-spark polyline { fill: none; stroke: var(--accent); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+.ov-spark circle { fill: var(--accent); }
+.ov-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+.ov-empty { max-width: 560px; margin: 8vh auto 0; }
+body.in-overview summary { cursor: pointer; padding: 10px 0 4px; }
+body.in-overview :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+/* ---------- v1.7.1: rest target, lower-weight hint ---------- */
+.rest-timer[data-phase="ready"] { border-color: var(--accent); color: var(--accent); }
+.rest-timer[data-phase="ready"] .rest-lbl { color: var(--accent); }
+.rest-timer[data-phase="over"] { border-color: var(--note); color: var(--note); }
+.rest-timer[data-phase="over"] svg, .rest-timer[data-phase="over"] .rest-lbl { color: var(--note); }
+.sugg.down { color: var(--note); }

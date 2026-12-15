@@ -1,6 +1,6 @@
 // Service worker: keeps the app working offline.
 // Bump VERSION on every release so phones pick up the new files.
-const VERSION = 'gymlog-v1.6.2';
+const VERSION = 'gymlog-v1.7.1';
 const FILES = [
   './',
   './index.html',
@@ -9,6 +9,8 @@ const FILES = [
   './js/db.js',
   './js/util.js',
   './js/chart.js',
+  './js/overview.js',
+  './js/overview-data.js',
   './manifest.webmanifest',
   './icons/icon-180.png',
   './icons/icon-192.png',
