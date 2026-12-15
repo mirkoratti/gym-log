@@ -31,6 +31,8 @@ Nessun server e nessun account: i dati restano nel telefono (IndexedDB) e si sal
 | `css/app.css` | stile (tema scuro, controlli grandi) |
 | `js/app.js` | schermate e logica |
 | `js/db.js` | IndexedDB, query, backup/import/CSV |
+| `js/overview.js` | Panoramica per computer e iPad: sola lettura, da un file di backup |
+| `js/overview-data.js` | calcoli della Panoramica |
 | `js/util.js` | funzioni di supporto |
 | `sw.js` | service worker per l'uso offline |
 

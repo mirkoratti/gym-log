@@ -1,9 +1,10 @@
 import { h, uid, parseNum, fmtW, fmtSet, fmtDate, fmtDateLong, relDays, daysSince, downloadBlob, stamp } from './util.js';
 import * as D from './db.js';
 import { lineChart } from './chart.js';
+import { viewOverview, initOverview, isWide } from './overview.js';
 
 const { S } = D;
-export const APP_VERSION = '1.6.0';
+export const APP_VERSION = '1.7.1';
 const app = document.getElementById('app');
 const BACKUP_WARN_DAYS = 7;
 const DEFAULT_EX = { repMin: 6, repMax: 8, increment: 2.5 };
@@ -220,24 +221,40 @@ function straightStep(s, min, max, inc) {
   return { kind: 'work', weight: s.weight, reps: s.reps + 1, action: 'rep' };
 }
 
+// New first-set weight when that set stayed below the range in the last two sessions, the second time
+// with no less weight: about -10%, in whole increments so it stays on weights that exist.
+// Null when no change is due, or when one increment would already be too big a cut.
+function lowerTo(last, prev, min, inc) {
+  if (!last || !prev || !(last.weight > 0) || last.reps >= min || prev.reps >= min) return null;
+  if (last.weight < prev.weight && !sameW(last.weight, prev.weight)) return null;   // already lowered: give it a second try
+  const w = r2(last.weight - Math.max(1, Math.round((last.weight * 0.1) / inc)) * inc);
+  return w >= last.weight * 0.75 ? w : null;
+}
+
 // Returns the plan for today: [{ kind, weight, reps, action, role, from }] where `from` is the
-// set of last time it derives from (null for a new back-off). todaySets only matter for topBackoff.
-function suggestFor(ex, lastSets, todaySets = []) {
+// set of last time it derives from (null for a new back-off). todaySets only matter for topBackoff;
+// prevSets are the sets of the session before the last one.
+function suggestFor(ex, lastSets, todaySets = [], prevSets = []) {
   if (!lastSets?.length || ex.repMax == null) return null;
   const max = ex.repMax;
   const min = ex.repMin ?? max;
   const inc = ex.increment || DEFAULT_EX.increment;
   const warm = (s) => ({ kind: 'warmup', weight: s.weight, reps: s.reps, action: 'same', role: null, from: s });
 
+  const firstWork = (sets) => (sets || []).find((s) => s.kind !== 'warmup');
+  const low = lowerTo(firstWork(lastSets), firstWork(prevSets), min, inc);
+  const step = (s) => (low != null && s.weight > low && !sameW(s.weight, low)   // no later set heavier than the new first one
+    ? { kind: 'work', weight: low, reps: Math.min(max, Math.max(min, s.reps)), action: 'down' } : straightStep(s, min, max, inc));
+
   if (!isTB(ex)) {
-    return lastSets.map((s) => (s.kind === 'warmup' ? warm(s) : { ...straightStep(s, min, max, inc), role: null, from: s }));
+    return lastSets.map((s) => (s.kind === 'warmup' ? warm(s) : { ...step(s), role: null, from: s }));
   }
 
   const lastWork = lastSets.filter((s) => s.kind !== 'warmup');
   if (!lastWork.length) return null;
   const bo = backoffOf(ex);
   const plan = lastSets.filter((s) => s.kind === 'warmup').map(warm);
-  const top = { ...straightStep(lastWork[0], min, max, inc), role: 'top', from: lastWork[0] };
+  const top = { ...step(lastWork[0]), role: 'top', from: lastWork[0] };
   plan.push(top);
 
   const todayTop = todaySets.find((s) => s.kind !== 'warmup');
@@ -279,14 +296,16 @@ function suggestionSummaryTB(ex, sugg) {
   if (!top) return null;
   const bo = backoffOf(ex);
   const max = ex.repMax, min = ex.repMin ?? ex.repMax, inc = fmtW(ex.increment || DEFAULT_EX.increment);
-  const ic = { up: '↑', rep: '+1', hold: '=' }[top.action];
+  const ic = { up: '↑', rep: '+1', hold: '=', down: '↓' }[top.action];
   const topTitle = top.action === 'up' ? `Top +${inc} kg → ${fmtW(top.weight)} × ${top.reps}` : `Top ${fmtW(top.weight)} × ${top.reps}`;
   const boTitle = bos.length ? ` · B-off ${fmtW(bos[0].weight)} × ${bos.map((b) => b.reps).join('/')}` : '';
   const topText = top.action === 'up'
     ? `Top: arrivata a ${max} ripetizioni (range ${min}–${max}), +${inc} kg e riparti da ${min}.`
     : top.action === 'rep'
       ? `Top: stesso peso, +1 ripetizione. A ${max} ripetizioni sali di ${inc} kg.`
-      : `Top: sotto le ${min} ripetizioni, stesso peso con obiettivo ${min}.`;
+      : top.action === 'down'
+        ? `Top: sotto le ${min} ripetizioni per due sedute di fila, scala a ${fmtW(top.weight)} kg e riparti da ${min}.`
+        : `Top: sotto le ${min} ripetizioni, stesso peso con obiettivo ${min}.`;
   let boText = '';
   if (bos.length) {
     const b = bos[0];
@@ -304,6 +323,10 @@ function suggestionSummary(ex, sugg) {
   const n = (a) => work.filter((x) => x.action === a).length;
   const max = ex.repMax, min = ex.repMin ?? ex.repMax, inc = fmtW(ex.increment || DEFAULT_EX.increment);
   const range = `range ${min}–${max} rip`;
+  if (n('down')) {
+    const w = fmtW(work.find((x) => x.action === 'down').weight);
+    return { icon: '↓', title: `Scala il peso: ${w} kg`, text: `La prima serie è rimasta sotto le ${min} ripetizioni per due sedute di fila (${range}): scendi a ${w} kg e riparti da ${min}.` };
+  }
   if (n('up')) {
     const rest = n('rep') ? ' Nelle altre serie: stesso peso, +1 ripetizione.' : '';
     return { icon: '↑', title: `Aumenta il peso: +${inc} kg`, text: `${n('up')} ${n('up') === 1 ? 'serie è arrivata' : 'serie sono arrivate'} a ${max} ripetizioni (${range}): sali di ${inc} kg e riparti da ${min}.${rest}` };
@@ -356,6 +379,23 @@ function fmtClock(ms) {
   return `${Math.floor(t / 60)}:${String(t % 60).padStart(2, '0')}`;
 }
 
+// Rest target in seconds. Set per exercise (restMin/restMax), otherwise guessed: long for compound lifts,
+// short for isolation. Lateral raise is isolation but keeps the long rest on purpose.
+const REST_LONG = [120, 180], REST_SHORT = [60, 90];
+const ISOLATION = /curl|extension|tricip|hyperext|iperest|\bfly\b|pector|croci/;
+const COMPOUND = /press|bench|panca|manubri 30|squat|stacc|rumen|hip thrust|\brow\b|remator|pulley|\blat\b|pull.?down|pull.?up|trazion|\bchin|\bdips?\b|affond|lunge|lateral raise/;
+function restDefault(ex) {
+  const n = (ex?.name ?? '').toLowerCase();
+  return isTB(ex) || (COMPOUND.test(n) && !ISOLATION.test(n)) ? REST_LONG : REST_SHORT;
+}
+const restTarget = (ex) => (ex?.restMin > 0 && ex?.restMax >= ex.restMin ? [ex.restMin, ex.restMax] : restDefault(ex));
+
+// Target after the last logged set; none after a warm-up.
+function restGoal(sess) {
+  const last = D.setsOf(sess.id).at(-1);
+  return last && last.kind !== 'warmup' ? restTarget(S.exercises.get(last.exerciseId)) : null;
+}
+
 // Tap toggles between rest time and total workout time; logging a set switches back to rest.
 let timerMode = 'rest';
 
@@ -366,9 +406,11 @@ function fmtLong(ms) {
 }
 
 function restTimer(sess) {
+  const goal = restGoal(sess);
   const el = h('button', {
     class: 'rest-timer', id: 'rest-timer', type: 'button',
     'data-rest': restStart(sess) || '', 'data-total': sess.startedAt,
+    'data-lo': goal?.[0], 'data-hi': goal?.[1],
     onclick: () => { timerMode = timerMode === 'rest' ? 'total' : 'rest'; updateRestTimer(el); },
   },
   h('span', { class: 'ico ico-rest' }, icon('timer', 18)),
@@ -386,10 +428,13 @@ function updateRestTimer(el = document.getElementById('rest-timer')) {
   const restOk = rest > 0 && now - rest < REST_HIDE_AFTER;
   const mode = timerMode === 'total' || !restOk ? 'total' : 'rest';
   el.dataset.mode = mode;
+  const sec = (now - rest) / 1000, lo = Number(el.dataset.lo), hi = Number(el.dataset.hi);
+  const phase = mode !== 'rest' || !hi || sec < lo ? '' : sec <= hi ? 'ready' : 'over';
+  el.dataset.phase = phase;
   el.querySelector('.rest-lbl').textContent = mode === 'rest' ? 'rec' : 'tot';
   el.querySelector('.rest-val').textContent = mode === 'rest' ? fmtClock(now - rest) : fmtLong(now - Number(el.dataset.total));
   el.setAttribute('aria-label', mode === 'rest'
-    ? 'Recupero dall\'ultima serie. Tocca per il tempo totale'
+    ? `Recupero dall'ultima serie${hi ? `, obiettivo ${fmtClock(lo * 1000)}–${fmtClock(hi * 1000)}` : ''}. Tocca per il tempo totale`
     : 'Tempo totale dell\'allenamento. Tocca per il recupero');
 }
 
@@ -426,7 +471,8 @@ document.addEventListener('focusout', clearUndo);
 // iOS: opening the keyboard scrolls the page to reveal the field and, once it closes, can leave the
 // (fixed) layout shifted so taps land on the wrong buttons. Put the page back at 0 when the keyboard goes away.
 const isField = (el) => el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement;
-const resetViewport = () => { if (!isField(document.activeElement)) window.scrollTo(0, 0); };
+// Not on the overview: it is long, has no fields, and would jump to the top at every click, zoom or rotation.
+const resetViewport = () => { if (!isField(document.activeElement) && !document.body.classList.contains('in-overview')) window.scrollTo(0, 0); };
 document.addEventListener('focusout', () => { [0, 100, 300, 600].forEach((ms) => setTimeout(resetViewport, ms)); });
 window.visualViewport?.addEventListener('resize', resetViewport);
 window.visualViewport?.addEventListener('scroll', () => { if (!isField(document.activeElement) && window.visualViewport.offsetTop) resetViewport(); });
@@ -440,7 +486,10 @@ function fitPanelPadding() {
 
 // ============================================================ Router
 
+const overviewUi = { toast, render: () => { if (location.hash.startsWith('#/panoramica')) render({ keepScroll: true }); } };
+
 const routes = [
+  [/^#\/panoramica$/, () => viewOverview(overviewUi), 'panoramica'],
   [/^#\/?$/, viewHome, 'home'],
   [/^#\/sessione$/, viewSession, 'session'],
   [/^#\/riepilogo\/(.+)$/, viewSummary, 'home'],
@@ -462,6 +511,7 @@ function render({ keepScroll = false } = {}) {
     if (m) { view = fn; tab = t; args = m.slice(1).map(decodeURIComponent); break; }
   }
   document.body.classList.toggle('in-session', tab === 'session');
+  document.body.classList.toggle('in-overview', tab === 'panoramica');
   syncWakeLock(tab === 'session');
   for (const a of document.querySelectorAll('#tabbar a')) a.classList.toggle('active', a.dataset.tab === tab);
   const nodes = [view(...args)].flat(Infinity).filter(Boolean);
@@ -544,7 +594,7 @@ async function startSession(template) {
   if (active) {
     if (template && active.templateId === template.id) return go('#/sessione');
     if (!confirm(`Hai una sessione in corso (${active.templateName}). Terminarla e iniziarne una nuova?`)) return;
-    await closeSession(active);
+    await closeSession(active, { endAt: forgottenSince(active) });
   }
   const sess = {
     id: uid(), gymId: currentGymId(), templateId: template?.id ?? null,
@@ -557,19 +607,53 @@ async function startSession(template) {
 }
 
 // Finishes a session; deletes it if no sets were logged. Returns true if it was kept.
-async function closeSession(sess, { saveToTemplate = false } = {}) {
+async function closeSession(sess, { saveToTemplate = false, endAt = null } = {}) {
   const sets = D.setsOf(sess.id);
   const ops = [{ store: 'meta', del: 'activeSessionId' }];
   if (!sets.length) {
     ops.push({ store: 'sessions', del: sess.id });
   } else {
-    ops.push({ store: 'sessions', put: { ...sess, finishedAt: Date.now() } });
+    ops.push({ store: 'sessions', put: { ...sess, finishedAt: endAt ?? Date.now() } });
     const tpl = S.templates.get(sess.templateId);
     if (saveToTemplate && tpl) ops.push({ store: 'templates', put: { ...tpl, items: sess.items.map((i) => ({ ...i })) } });
   }
   await D.write(ops);
   return sets.length > 0;
 }
+
+// A session whose last set is more than an hour old was probably never closed.
+// Returns the time of that set, or null.
+const FORGOTTEN_AFTER = 60 * 60 * 1000;
+function forgottenSince(sess) {
+  const last = restStart(sess);
+  return last && Date.now() - last > FORGOTTEN_AFTER ? last : null;
+}
+
+const fmtWhen = (ts) => `${new Date(ts).toDateString() === new Date().toDateString() ? '' : `${fmtDate(ts)}, `}${new Date(ts).toLocaleTimeString('it-CH', { hour: '2-digit', minute: '2-digit' })}`;
+
+// On opening the app: offer to close a forgotten session at the time of its last set. Asked once per last set.
+let forgottenAsked = null;
+function askForgotten() {
+  const sess = activeSession();
+  const end = sess && forgottenSince(sess);
+  if (!end || forgottenAsked === end || document.querySelector('.backdrop')) return;
+  forgottenAsked = end;
+  sheet((close) => [
+    h('h2', null, 'Sessione ancora aperta'),
+    h('p', { class: 'muted' }, `${sess.templateName}, ultima serie: ${fmtWhen(end)}. Vuoi chiuderla a quell'ora? Così la durata resta corretta.`),
+    h('div', { class: 'stack' },
+      h('button', { class: 'btn primary block', onclick: async () => {
+        close();
+        const now = activeSession();
+        if (now?.id !== sess.id) return;
+        await closeSession(now, { endAt: end });
+        draft = null;
+        go(`#/riepilogo/${sess.id}`);
+      } }, `Chiudi all'ultima serie`),
+      h('button', { class: 'btn block', onclick: close }, 'Continua l\'allenamento')),
+  ]);
+}
+document.addEventListener('visibilitychange', () => { if (!document.hidden) askForgotten(); });
 
 // ============================================================ Session
 
@@ -578,9 +662,9 @@ function prefill(sess, ex, today, last, sugg) {
   const ni = nextIndex(ex, sugg, today);
   if (sugg && sugg[ni]) {
     const s = sugg[ni];
-    // Higher suggested weight: keep last time's weight/reps as the default and offer the
+    // Different suggested weight (higher or lower): keep last time's weight/reps as the default and offer the
     // new one as a tappable hint in the weight field (see sessionPanel).
-    if (s.kind === 'work' && s.action === 'up' && s.from && !sameW(s.from.weight, s.weight)) {
+    if (s.kind === 'work' && (s.action === 'up' || s.action === 'down') && s.from && !sameW(s.from.weight, s.weight)) {
       return { kind: s.kind, weight: s.from.weight, reps: s.from.reps, base: { weight: s.from.weight, reps: s.from.reps }, up: { weight: s.weight, reps: s.reps } };
     }
     return { kind: s.kind, weight: s.weight, reps: s.reps };
@@ -618,8 +702,8 @@ function viewSession() {
   if (!ex) return [head, h('div', { class: 'empty-state' }, 'Esercizio non trovato. Rimuovilo dall\'elenco.')];
 
   const today = D.setsOf(sess.id, ex.id);
-  const last = D.lastTime(ex.id, sess.id);
-  const sugg = suggestFor(ex, last?.sets, today);
+  const [last, prev] = D.historyOf(ex.id, sess.id);
+  const sugg = suggestFor(ex, last?.sets, today, prev?.sets);
   const key = `${sess.id}|${ex.id}|${today.length}`;
   if (!draft || draft.key !== key) draft = { key, ...prefill(sess, ex, today, last, sugg) };
 
@@ -655,7 +739,7 @@ function sessionPanel(sess, idx, ex, today, done) {
     type: 'text', inputmode: 'decimal', value: draft.weight == null ? '' : fmtW(draft.weight), placeholder: '0',
     'aria-label': 'Peso in kg', oninput: (e) => { draft.weight = parseNum(e.target.value); syncUp(); },
   });
-  // Hint with the suggested higher weight; tap to apply it. Reps follow the weight: the suggested
+  // Hint with the suggested new weight; tap to apply it. Reps follow the weight: the suggested
   // reps when the weight is the suggested one, last time's reps when it is back to last time's weight.
   const up = draft.up;
   const upBtn = up ? h('button', {
@@ -862,6 +946,12 @@ function openFinish(sess) {
   const tpl = S.templates.get(sess.templateId);
   const orderChanged = tpl && JSON.stringify(tpl.items.map((i) => i.exerciseId)) !== JSON.stringify(sess.items.map((i) => i.exerciseId));
   let saveToTemplate = false;
+  const end = forgottenSince(sess);
+  const finish = async (endAt) => {
+    const kept = await closeSession(sess, { saveToTemplate, endAt });
+    draft = null;
+    go(kept ? `#/riepilogo/${sess.id}` : '#/');
+  };
   const skippedNames = sess.items.filter((it) => !it.optional && !D.setsOf(sess.id, it.exerciseId).length).map((it) => exName(it.exerciseId));
   sheet((close) => [
     h('h2', null, 'Terminare la sessione?'),
@@ -872,14 +962,14 @@ function openFinish(sess) {
     orderChanged && sets.length ? h('label', { class: 'check' },
       h('input', { type: 'checkbox', onchange: (e) => { saveToTemplate = e.target.checked; } }),
       h('span', null, `Salva questo elenco e ordine nella scheda «${tpl.name}»`)) : null,
-    h('div', { class: 'actions' },
-      h('button', { class: 'btn', onclick: close }, 'Continua'),
-      h('button', { class: 'btn primary', onclick: async () => {
-        close();
-        const kept = await closeSession(sess, { saveToTemplate });
-        draft = null;
-        go(kept ? `#/riepilogo/${sess.id}` : '#/');
-      } }, 'Termina')),
+    end ? h('p', { class: 'small muted' }, `Ultima serie: ${fmtWhen(end)}. Chiudendo a quell'ora la durata resta corretta.`) : null,
+    end ? h('div', { class: 'stack' },
+      h('button', { class: 'btn primary block', onclick: () => { close(); finish(end); } }, `Chiudi all'ultima serie`),
+      h('button', { class: 'btn block', onclick: () => { close(); finish(null); } }, 'Chiudi adesso'),
+      h('button', { class: 'btn ghost block', onclick: close }, 'Continua'))
+      : h('div', { class: 'actions' },
+        h('button', { class: 'btn', onclick: close }, 'Continua'),
+        h('button', { class: 'btn primary', onclick: () => { close(); finish(null); } }, 'Termina')),
   ]);
 }
 
@@ -975,6 +1065,9 @@ function editExercise(ex, { showArchive = false } = {}) {
     const inc = h('input', { class: 'input', inputmode: 'decimal', value: fmtW(ex.increment ?? DEFAULT_EX.increment) });
     const setup = h('textarea', { class: 'input', placeholder: 'es. schienale 6, sedile basso' }, ex.setupNote || '');
     const next = h('textarea', { class: 'input', placeholder: 'es. provare 17,5 kg' }, ex.nextNote || '');
+    const rest0 = restTarget(ex);
+    const restLo = h('input', { class: 'input', inputmode: 'numeric', value: rest0[0] });
+    const restHi = h('input', { class: 'input', inputmode: 'numeric', value: rest0[1] });
     let archived = !!ex.archived;
     let scheme = isTB(ex) ? 'topBackoff' : 'straight';
     const bo0 = backoffOf(ex);
@@ -1013,6 +1106,9 @@ function editExercise(ex, { showArchive = false } = {}) {
         h('label', null, lblMax, rmax),
         h('label', null, h('span', { class: 'field-label' }, 'Incremento kg'), inc)),
       boBox,
+      h('div', { class: 'grid2' },
+        h('label', null, h('span', { class: 'field-label' }, 'Recupero min (secondi)'), restLo),
+        h('label', null, h('span', { class: 'field-label' }, 'Recupero max (secondi)'), restHi)),
       h('label', null, h('span', { class: 'field-label' }, 'Regolazioni e note fisse'), setup),
       h('label', null, h('span', { class: 'field-label' }, 'Nota per la prossima volta'), next),
       showArchive ? h('label', { class: 'check' },
@@ -1026,6 +1122,11 @@ function editExercise(ex, { showArchive = false } = {}) {
           const min = parseNum(rmin.value), max = parseNum(rmax.value);
           if (min != null && max != null && min > max) return toast('Il minimo supera il massimo');
           const patch = { scheme };
+          const lo = Math.round(parseNum(restLo.value) ?? 0), hi = Math.round(parseNum(restHi.value) ?? 0);
+          if (lo !== rest0[0] || hi !== rest0[1]) {   // untouched = keep following the default
+            if (!(lo > 0 && hi >= lo)) return toast('Recupero non valido');
+            patch.restMin = lo; patch.restMax = hi;
+          }
           if (scheme === 'topBackoff') {
             const b = { pct: parseNum(boPct.value), sets: Math.round(parseNum(boSets.value) ?? 0), repMin: Math.round(parseNum(boMin.value) ?? 0), repMax: Math.round(parseNum(boMax.value) ?? 0) };
             if (!(b.pct > 0 && b.pct < 100)) return toast('% scarico tra 1 e 99');
@@ -1138,7 +1239,7 @@ function viewExercise(id) {
       `${S.gyms.get(ex.gymId)?.name ?? ''} · ${schemeLabel(ex)}${ex.archived ? ' · archiviato' : ''}`),
     ex.setupNote ? h('div', { class: 'note-chip setup' }, '⚙︎ ', ex.setupNote) : null,
     ex.nextNote ? h('div', { class: 'note-chip next' }, '→ ', ex.nextNote) : null,
-    hist.length ? nextTimeCard(ex, hist[0]) : null,
+    hist.length ? nextTimeCard(ex, hist[0], hist[1]) : null,
     hist.length ? exerciseProgress(hist, ex) : h('div', { class: 'empty-state' }, 'Ancora nessuna serie registrata.'),
     hist.length ? h('h2', null, 'Storico') : null,
     hist.map(({ session, sets }) => [
@@ -1159,8 +1260,8 @@ function schemeLabel(ex) {
 }
 
 
-function nextTimeCard(ex, last) {
-  const sugg = suggestFor(ex, last.sets);
+function nextTimeCard(ex, last, prev) {
+  const sugg = suggestFor(ex, last.sets, [], prev?.sets);
   const work = (sugg || []).filter((x) => x.kind === 'work');
   if (!work.length) return null;
   return [
@@ -1517,7 +1618,11 @@ async function init() {
   } catch { persisted = null; }
   window.addEventListener('hashchange', () => render());
   if (S.meta.activeSessionId && !S.sessions.has(S.meta.activeSessionId)) await D.write([{ store: 'meta', del: 'activeSessionId' }]);
+  // Computer and iPad open on the overview; the phone, or a running session, on the log as always.
+  if (/^(#\/?)?$/.test(location.hash) && isWide() && !activeSession()) history.replaceState(null, '', '#/panoramica');
+  initOverview(overviewUi);
   render();
+  askForgotten();
   registerServiceWorker();
 }
 
