@@ -2,7 +2,7 @@
 // points: [{ x: timestamp, y: number, detail: string, pr?: bool, badge?: string }], sorted by x.
 // pr points are drawn as highlighted dots; badge is shown in the tooltip.
 
-import { h } from './util.js';
+import { h, fmtW } from './util.js';
 
 const NS = 'http://www.w3.org/2000/svg';
 const W = 340, H = 210;
@@ -26,6 +26,55 @@ function niceStep(range, count) {
 const fmtTick = (v) => (Math.abs(v) >= 10000 ? `${Math.round(v / 1000)}K` : String(Math.round(v * 10) / 10));
 const fmtAxisDate = new Intl.DateTimeFormat('it-CH', { day: 'numeric', month: 'short' });
 const fmtTipDate = new Intl.DateTimeFormat('it-CH', { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' });
+
+// Double progression, one point per session: reps of the first working set against the rep range (shaded band).
+// The line breaks whenever the weight changes and the new weight is written above, so going back to fewer
+// reps with more weight does not look like a drop.
+// points: [{ x: timestamp, reps, weight, pr?: bool, badge?: string }], oldest first.
+export function repsChart(points, { min, max }) {
+  const H2 = 220, T = 34, B = 26, L = 30, R = 12;
+  const lo = Math.max(0, Math.min(min ?? Infinity, ...points.map((p) => p.reps)) - 1);
+  const hi = Math.max(max ?? 0, ...points.map((p) => p.reps)) + 1;
+  const pw = W - L - R, ph = H2 - T - B, slot = pw / points.length;
+  const sx = (i) => L + slot * (i + 0.5), sy = (v) => T + ph - ((v - lo) / (hi - lo)) * ph;
+  const svg = s('svg', { viewBox: `0 0 ${W} ${H2}`, class: 'chart-svg', role: 'img',
+    'aria-label': `Ripetizioni della prima serie, seduta per seduta: ${points.map((p) => `${p.reps} con ${fmtW(p.weight)} kg`).join(', ')}` });
+  if (min != null && max != null) {
+    svg.append(s('rect', { x: L, width: pw, y: sy(max + 0.5), height: sy(min - 0.5) - sy(max + 0.5), class: 'band' }));
+    for (const v of new Set([min, max])) svg.append(s('text', { x: L - 6, y: sy(v) + 4, class: 'tick', 'text-anchor': 'end' }, String(v)));
+  }
+  // ---- one run per weight
+  const runs = [];
+  points.forEach((p, i) => { if (i && Math.abs(points[i - 1].weight - p.weight) < 1e-6) runs.at(-1).push(i); else runs.push([i]); });
+  let labelEnd = -Infinity;
+  runs.forEach((run, k) => {
+    const x = L + slot * run[0];
+    if (k) svg.append(s('line', { x1: x, x2: x, y1: T - 8, y2: T + ph, class: 'grid' }));
+    if (run.length > 1) svg.append(s('path', { class: 'line', d: run.map((i, j) => `${j ? 'L' : 'M'}${sx(i).toFixed(1)},${sy(points[i].reps).toFixed(1)}`).join(' ') }));
+    const label = fmtW(points[run[0]].weight), y = x + 3 < labelEnd ? 11 : 24;   // second row when the labels would touch
+    svg.append(s('text', { x: x + 3, y, class: 'tick weight' }, label));
+    if (y === 24) labelEnd = x + 3 + label.length * 7 + 4;
+  });
+  points.forEach((p, i) => svg.append(s('circle', { cx: sx(i), cy: sy(p.reps), r: p.pr ? 5.5 : 4.5, class: p.pr ? 'dot pr' : 'dot' })));
+  svg.append(s('text', { x: sx(0), y: H2 - 6, class: 'tick', 'text-anchor': points.length > 1 ? 'start' : 'middle' }, fmtAxisDate.format(new Date(points[0].x))));
+  if (points.length > 1) svg.append(s('text', { x: W - R, y: H2 - 6, class: 'tick', 'text-anchor': 'end' }, fmtAxisDate.format(new Date(points.at(-1).x))));
+
+  const focus = s('circle', { r: 7.5, class: 'ring' });
+  const hit = s('rect', { x: 0, y: 0, width: W, height: H2, fill: 'transparent' });
+  svg.append(focus, hit);
+  const tip = h('div', { class: 'chart-tip' });
+  const select = (i) => {
+    const p = points[i];
+    focus.setAttribute('cx', sx(i)); focus.setAttribute('cy', sy(p.reps));
+    tip.replaceChildren(...[h('b', null, `${p.reps} × ${fmtW(p.weight)} kg`), h('span', null, ` · ${fmtTipDate.format(new Date(p.x))}`),
+      p.badge ? h('div', { class: 'chart-badge' }, p.badge) : null].filter(Boolean));
+  };
+  const at = (e) => { const r = svg.getBoundingClientRect(); return Math.min(points.length - 1, Math.max(0, Math.floor((((e.clientX - r.left) / r.width) * W - L) / slot))); };
+  hit.addEventListener('pointerdown', (e) => select(at(e)));
+  hit.addEventListener('pointermove', (e) => { if (e.buttons || e.pointerType === 'mouse') select(at(e)); });
+  select(points.length - 1);
+  return h('div', { class: 'chart' }, tip, svg);
+}
 
 export function lineChart(points, { unit = 'kg', decimals = 1 } = {}) {
   const wrap = h('div', { class: 'chart' });

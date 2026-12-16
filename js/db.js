@@ -119,12 +119,23 @@ export const sessionsSorted = () => [...S.sessions.values()].sort((a, b) => b.st
 
 export const isEmpty = () => STORES.every((s) => S[s].size === 0);
 
+// ---------- Goals ----------
+
+const GOALS = { week: 3, minutes: 80 };   // sessions per week, longest session in minutes
+function cleanGoals(g) {
+  const ok = (v, lo, hi) => Number.isInteger(v) && v >= lo && v <= hi;
+  return { week: ok(g?.week, 1, 7) ? g.week : GOALS.week, minutes: ok(g?.minutes, 20, 240) ? g.minutes : GOALS.minutes };
+}
+export const goals = () => cleanGoals(S.meta.goals);
+export const setGoals = (patch) => setMeta('goals', cleanGoals({ ...goals(), ...patch }));
+
 // ---------- Backup ----------
 
+// `settings` is optional: files made before 1.8.0 do not have it.
 export function exportObject() {
   const data = {};
   for (const s of STORES) data[s] = [...S[s].values()];
-  return { app: 'gymlog', schema: SCHEMA, exportedAt: new Date().toISOString(), data };
+  return { app: 'gymlog', schema: SCHEMA, exportedAt: new Date().toISOString(), ...(S.meta.goals ? { settings: { goals: goals() } } : {}), data };
 }
 
 export function validateBackup(obj) {
@@ -158,6 +169,8 @@ export async function importBackup(obj, mode) {
     await run(['meta'], (t) => t.objectStore('meta').delete('activeSessionId'));
   }
   await load();
+  // Goals come back with a full restore; a merge never overwrites the ones already chosen here.
+  if (obj.settings?.goals && (mode === 'replace' || !S.meta.goals)) await setMeta('goals', cleanGoals(obj.settings.goals));
 }
 
 export function toCsv() {
