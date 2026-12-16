@@ -51,6 +51,14 @@ export function musclesOf(ex) {
   return { direct: only.length === 1 ? only[0][0] : 'altro', indirect: [] };
 }
 
+// Session length in minutes, from the start to the last logged set: "Termina" is often tapped much later.
+// Null when it cannot be known (imported from notes, no sets, resumed another day).
+export function sessionMinutes(sess, sets) {
+  if (!sets?.length || /importata dalle note/i.test(sess.note || '')) return null;
+  const m = (Math.max(...sets.map((s) => s.ts)) - sess.startedAt) / 60000;
+  return m >= 0 && m <= BROKEN_MINUTES ? m : null;
+}
+
 const e1rm = (s) => (s.weight || 0) * (1 + s.reps / 30);   // Epley, only to compare a lift with itself
 const isTB = (ex) => ex.scheme === 'topBackoff';
 
@@ -67,7 +75,7 @@ function median(xs) {
 }
 
 // "Push A" and "Push" are the same kind of session.
-const kindOf = (s) => (s.templateId || s.templateName ? (s.templateName || '').trim().split(/\s+/)[0] : '') || 'Libera';
+export const kindOf = (s) => (s.templateId || s.templateName ? (s.templateName || '').trim().split(/\s+/)[0] : '') || 'Libera';
 
 function exerciseRow(ex, rows, now, gymName) {
   const score = rows.map((r) => {
@@ -89,28 +97,35 @@ function exerciseRow(ex, rows, now, gymName) {
   const load = rows.map((r) => r.work.reduce((a, s) => a + (s.weight || 0) * s.reps, 0));
   const moreWork = !isTB(ex) && n > 1 && load[n - 1] > Math.max(...load.slice(0, -1));
 
-  let status;
-  if (now - last.at > PAUSED_DAYS * DAY) status = 'pausa';
-  else if (last.best.weight != null && ex.repMax && rows[n - 1].work[0].reps >= ex.repMax) status = 'aumenta';
-  else if (n < 3 || !score[bestIdx].value) status = 'pochi';
-  else if (n >= 5 && sinceBest >= 2 && lastTwo <= before * 0.93) status = 'calo';
-  else if (sinceBest >= STALL) status = moreWork ? 'sale' : 'fermo';
-  else if (sinceBest <= 1) status = 'sale';
-  else status = 'stabile';
+  // First working set at the top of the range: a position, not a trend, so it is kept apart from the trend.
+  const paused = now - last.at > PAUSED_DAYS * DAY;
+  const atMax = !paused && n >= 2 && last.best.weight != null && !!ex.repMax && rows[n - 1].work[0].reps >= ex.repMax;
+
+  let trend;
+  if (paused) trend = 'pausa';
+  else if (n < 3 || !score[bestIdx].value) trend = 'pochi';
+  else if (n >= 5 && sinceBest >= 2 && lastTwo <= before * 0.93) trend = 'calo';
+  else if (sinceBest >= STALL) trend = moreWork ? 'sale' : 'fermo';
+  else if (sinceBest <= 1) trend = 'sale';
+  else trend = 'stabile';
   return {
-    ex, gymName, status, sinceBest, n, lastAt: last.at, last: last.best, top: rows[n - 1].work[0], bestSet: score[bestIdx].best,
+    ex, gymName, status: atMax ? 'aumenta' : trend, trend, atMax, sinceBest, n, lastAt: last.at, last: last.best, top: rows[n - 1].work[0], bestSet: score[bestIdx].best,
     points: score.slice(-10).map((p) => p.value), below, counted, belowShare: counted ? below / counted : 0,
   };
 }
 
-// snap: a validated backup file. weeks: how many finished weeks the averages cover.
-export function analyse(snap, weeks = 4) {
+// snap: a validated backup file, or the live data in the same shape. weeks: how many finished weeks the averages cover.
+// live: the running week stays open until Monday (a backup made on Sunday counts that week as finished).
+export function analyse(snap, weeks = 4, { live = false } = {}) {
   const { gyms, exercises, templates, sessions, sets } = snap.data;
   const now = Date.parse(snap.exportedAt) || Math.max(...sessions.map((s) => s.startedAt));
   const gymName = new Map(gyms.map((g) => [g.id, g.name]));
   const exById = new Map(exercises.map((e) => [e.id, e]));
   const work = new Map();     // sessionId -> working sets in order
+  const all = new Map();      // sessionId -> every set, for the duration
   for (const s of sets) {
+    if (!all.has(s.sessionId)) all.set(s.sessionId, []);
+    all.get(s.sessionId).push(s);
     if (s.kind === 'warmup') continue;
     if (!work.has(s.sessionId)) work.set(s.sessionId, []);
     work.get(s.sessionId).push(s);
@@ -119,8 +134,8 @@ export function analyse(snap, weeks = 4) {
   const done = sessions.filter((s) => work.has(s.id) && s.startedAt <= now).sort((a, b) => a.startedAt - b.startedAt);
   if (!done.length) return null;
 
-  // Averages use finished weeks only. A backup made on Sunday counts that week as finished.
-  const closed = new Date(now).getDay() === 0 ? monday(now, 1) : monday(now);
+  // Averages use finished weeks only.
+  const closed = !live && new Date(now).getDay() === 0 ? monday(now, 1) : monday(now);
   const first = monday(done[0].startedAt);
   const available = Math.max(1, Math.round((closed - first) / (7 * DAY)));
   const span = Math.min(weeks, available);
@@ -145,8 +160,19 @@ export function analyse(snap, weeks = 4) {
     .map((m) => ({ key: m.key, label: m.label, direct: m.direct / span, indirect: m.indirect / span, perWeek: m.days.size / span }))
     .sort((a, b) => b.direct - a.direct);
 
-  // ---- calendar: one row per kind of session, one column per week (the running week last)
+  // ---- own plan: direct sets of one full round of the programme. For each planned kind: the fullest of the
+  // last three sessions, so a workout cut short does not lower the plan
   const planned = [...new Set([...templates].sort((a, b) => (a.order ?? 0) - (b.order ?? 0)).map((t) => kindOf({ templateName: t.name })))];
+  for (const m of muscles) m.plan = 0;
+  for (const kind of planned) {
+    const lists = done.filter((s) => kindOf(s) === kind).slice(-3).reverse().map((s) => work.get(s.id));
+    for (const x of lists.sort((x, y) => y.length - x.length)[0] ?? []) {
+      const m = muscles.find((y) => y.key === musclesOf(exById.get(x.exerciseId)).direct);
+      if (m) m.plan++;
+    }
+  }
+
+  // ---- calendar: one row per kind of session, one column per week (the running week last)
   const kinds = [...planned, ...new Set(done.map(kindOf).filter((k) => !planned.includes(k)))]
     .filter((k) => done.some((s) => kindOf(s) === k));
   const calEnd = monday(now, 1);
@@ -158,15 +184,14 @@ export function analyse(snap, weeks = 4) {
   const calendar = kinds.map((kind) => {
     const mine = done.filter((s) => kindOf(s) === kind);
     return { kind, planned: planned.includes(kind), lastAt: mine.at(-1).startedAt,
-      cells: cols.map((c) => mine.filter((s) => s.startedAt >= c.start && s.startedAt < c.end).map((s) => s.startedAt)) };
+      count: mine.length, cells: cols.map((c) => mine.filter((s) => s.startedAt >= c.start && s.startedAt < c.end).map((s) => s.startedAt)) };
   }).filter((r) => r.planned || r.cells.some((c) => c.length));
 
   // ---- duration
-  const mins = (s) => (s.finishedAt - s.startedAt) / 60000;
-  const real = (s) => s.finishedAt && mins(s) <= BROKEN_MINUTES && !/importata dalle note/i.test(s.note || '');
-  const broken = inRange.filter((s) => s.finishedAt && mins(s) > BROKEN_MINUTES).map((s) => s.startedAt);
+  const minsOf = (s) => sessionMinutes(s, all.get(s.id));
+  const broken = inRange.filter((s) => minsOf(s) == null && !/importata dalle note/i.test(s.note || '')).map((s) => s.startedAt);
   const duration = kinds.map((kind) => {
-    const xs = inRange.filter((s) => kindOf(s) === kind && real(s)).map(mins);
+    const xs = inRange.filter((s) => kindOf(s) === kind).map(minsOf).filter((m) => m != null);
     return xs.length ? { kind, n: xs.length, median: median(xs), min: Math.min(...xs), max: Math.max(...xs) } : null;
   }).filter(Boolean);
 
@@ -181,7 +206,7 @@ export function analyse(snap, weeks = 4) {
     .map(([id, list]) => exerciseRow(exById.get(id), list, now, gymName.get(exById.get(id).gymId) ?? ''));
 
   const out = {
-    now, from, to: closed - 1, weeks: span, perWeek: inRange.length / span, sessions: inRange.length,
+    now, from, to: closed - 1, weeks: span, fullWeeks: closed > first, perWeek: inRange.length / span, sessions: inRange.length,
     gyms: [...gyms].sort((a, b) => (a.order ?? 0) - (b.order ?? 0)), muscles, unknown: [...unknown], cols, calendar, duration, broken, rows,
   };
   out.priorities = priorities(out);

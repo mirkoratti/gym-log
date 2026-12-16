@@ -79,7 +79,7 @@ function choice(label, options, value, onChange) {
     h('button', { class: v === value ? 'on' : '', 'aria-pressed': String(v === value), onclick: () => onChange(v) }, l)));
 }
 
-function spark(points) {
+export function spark(points) {
   if (points.length < 2) return null;
   const W = 96, H = 26, lo = Math.min(...points), hi = Math.max(...points), r = hi - lo || 1;
   const xy = points.map((p, i) => [3 + (i / (points.length - 1)) * (W - 6), hi === lo ? H / 2 : H - 3 - ((p - lo) / r) * (H - 6)]);
@@ -116,12 +116,13 @@ function calendarCard(a) {
 
 function durationCard(a) {
   return h('section', { class: 'card' }, h('h2', null, 'Durata'),
+    h('p', { class: 'small muted' }, 'Dall\'inizio all\'ultima serie registrata.'),
     a.duration.length ? h('table', { class: 'ov-table' },
       h('thead', null, h('tr', null, h('th', null, 'Seduta'), h('th', null, 'Tipica'), h('th', null, 'Min–max'), h('th', null, `Limite ${MAX_MINUTES} min`))),
       h('tbody', null, a.duration.map((d) => h('tr', null, h('th', { scope: 'row' }, d.kind), h('td', null, h('b', null, `${Math.round(d.median)} min`)),
         h('td', { class: 'muted' }, `${Math.round(d.min)}–${Math.round(d.max)}`),
         h('td', null, h('span', { class: `ov-tag ${Math.round(d.median) > MAX_MINUTES ? 'warn' : 'good'}` }, Math.round(d.median) > MAX_MINUTES ? 'Oltre' : 'Ok')))))) : h('p', { class: 'muted' }, 'Nessuna durata nel periodo.'),
-    a.broken.length ? h('p', { class: 'small muted' }, `Esclusa perché non terminata: ${a.broken.map(dm).join(', ')}.`) : null);
+    a.broken.length ? h('p', { class: 'small muted' }, `Esclusa perché senza una durata affidabile: ${a.broken.map(dm).join(', ')}.`) : null);
 }
 
 function exercisesCard(a, redraw) {

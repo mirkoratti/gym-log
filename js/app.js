@@ -1,34 +1,31 @@
-import { h, uid, parseNum, fmtW, fmtSet, fmtDate, fmtDateLong, relDays, daysSince, downloadBlob, stamp } from './util.js';
+import { h, uid, parseNum, fmtW, fmtSet, fmtDate, fmtDateLong, relDays, daysSince, byName, downloadBlob, stamp } from './util.js';
 import * as D from './db.js';
-import { lineChart } from './chart.js';
-import { viewOverview, initOverview, isWide } from './overview.js';
+import { icon } from './icons.js';
+import { lineChart, repsChart } from './chart.js';
+import { viewOverview, initOverview, isWide, spark } from './overview.js';
+import { analyse, kindOf } from './overview-data.js';
+import { indexSets, sessionRows, byWeek } from './history-data.js';
 
 const { S } = D;
-export const APP_VERSION = '1.7.1';
+export const APP_VERSION = '1.8.0';
 const app = document.getElementById('app');
 const BACKUP_WARN_DAYS = 7;
 const DEFAULT_EX = { repMin: 6, repMax: 8, increment: 2.5 };
 
 let persisted = null;      // result of navigator.storage.persist()
 let draft = null;          // values in the set editor of the session screen
-let historyTab = 'sessioni';
-let chartMetric = 'e1rm';
+// State of the Storico and Impostazioni screens: kept while the app is open, so going back finds them as they were.
+let historyTab = 'andamento';
+let sessKind = 'all', weeksShown = 8;
+let exGym = 'all', exFilter = 'all', exQuery = '';
+let muscleWeeks = 4;
+let chartMetric = 'e1rm';   // every exercise opens on the 1RM: reset by navigate()
 let chartRange = 'all';
+let showAllHist = null;    // exercise whose whole history is open
+const openFolds = new Set();   // blocks of sets left open
+let setGym = null, setQuery = '';
 let progOpen = false;      // progression hint expanded in the session screen
 try { progOpen = localStorage.getItem('gymlog.progOpen') === '1'; } catch { /* storage unavailable */ }
-
-// Inline SVG icons (stroke = currentColor)
-const ICONS = {
-  list: '<path d="M9 6h11M9 12h11M9 18h11"/><circle cx="4.5" cy="6" r="1.2" fill="currentColor" stroke="none"/><circle cx="4.5" cy="12" r="1.2" fill="currentColor" stroke="none"/><circle cx="4.5" cy="18" r="1.2" fill="currentColor" stroke="none"/>',
-  timer: '<circle cx="12" cy="13.5" r="7.5"/><path d="M12 9.5v4l2.5 2M9.5 2.5h5"/>',
-  chevron: '<path d="M6 9l6 6 6-6"/>',
-  total: '<circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12h4"/>',
-};
-function icon(name, size = 22) {
-  const t = document.createElement('template');
-  t.innerHTML = `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[name]}</svg>`;
-  return t.content.firstChild;
-}
 
 // ============================================================ UI helpers
 
@@ -139,6 +136,7 @@ const MUSCLE_GUESS = [
   ['tricipiti', /tricip|push.?down|french|skull|\bdips?\b/],
   ['bicipiti', /bicip|curl|hammer|martello/],
   ['spalle', /spall|shoulder|lateral|alzat|military|overhead|arnold|face.?pull|deltoid|reverse|rear|posterior|\bshrug/],
+  ['schiena', /\blat\b/],   // "Lat singolo con panca" is back, not chest
   ['petto', /pett|pector|chest|panca|bench|croci|\bfly|pec.?dec|butterfly|push.?up|flession/],
   ['schiena', /schien|\blat\b|pull.?down|pulley|\brow|remator|trazion|pull.?up|chin|stacc|deadlift|dorsal|lombar|hyperext|iperest|t.?bar/],
 ];
@@ -150,50 +148,6 @@ function byMuscle(exs) {
   const groups = new Map(MUSCLES.map(([k]) => [k, []]));
   for (const e of exs) groups.get(muscleOf(e)).push(e);
   return [...groups].filter(([, list]) => list.length);
-}
-
-// ============================================================ Records
-// A session sets a record on an exercise when, compared with ALL earlier sessions of that exercise:
-//   peso: its heaviest working set is heavier than any before;
-//   e1rm: its estimated 1RM (same set the charts use) is higher than any before.
-// The first session of an exercise sets no record (nothing to beat).
-// Returns Map(sessionId -> Map(exerciseId -> { peso?: set, e1rm?: set })).
-function computeRecords() {
-  const byEx = new Map();
-  for (const s of S.sets.values()) {
-    if (s.kind === 'warmup' || !S.sessions.has(s.sessionId)) continue;
-    if (!byEx.has(s.exerciseId)) byEx.set(s.exerciseId, new Map());
-    const m = byEx.get(s.exerciseId);
-    if (!m.has(s.sessionId)) m.set(s.sessionId, []);
-    m.get(s.sessionId).push(s);
-  }
-  const out = new Map();
-  for (const [exId, m] of byEx) {
-    const ex = S.exercises.get(exId);
-    const rows = [...m].map(([sid, sets]) => ({ sid, at: S.sessions.get(sid).startedAt, work: sets.sort((a, b) => a.ts - b.ts) }))
-      .sort((a, b) => a.at - b.at);
-    let maxW = null, maxR = null;
-    for (const r of rows) {
-      const hv = heaviest(r.work), br = bestE1rmSet(ex, r.work);
-      const w = hv.weight || 0, rm = e1rm(br);
-      const rec = {};
-      if (maxW != null && w > maxW + 1e-6) rec.peso = hv;
-      if (maxR != null && rm > maxR + 0.05) rec.e1rm = br;
-      if (rec.peso || rec.e1rm) {
-        if (!out.has(r.sid)) out.set(r.sid, new Map());
-        out.get(r.sid).set(exId, rec);
-      }
-      maxW = Math.max(maxW ?? 0, w);
-      maxR = Math.max(maxR ?? 0, rm);
-    }
-  }
-  return out;
-}
-
-function recordPill(rec) {
-  if (!rec) return null;
-  const label = rec.peso && rec.e1rm ? 'Record peso + 1RM' : rec.peso ? `Record peso ${fmtW(rec.peso.weight)} kg` : 'Record 1RM';
-  return h('span', { class: 'pill pr' }, `🏆 ${label}`);
 }
 
 // ============================================================ Progression (double progression)
@@ -494,9 +448,13 @@ const routes = [
   [/^#\/sessione$/, viewSession, 'session'],
   [/^#\/riepilogo\/(.+)$/, viewSummary, 'home'],
   [/^#\/storico$/, viewHistory, 'storico'],
+  [/^#\/storico\/muscoli$/, viewMuscles, 'storico'],
   [/^#\/storico\/sessione\/(.+)$/, viewSessionDetail, 'storico'],
   [/^#\/storico\/esercizio\/(.+)$/, viewExercise, 'storico'],
   [/^#\/impostazioni$/, viewSettings, 'impostazioni'],
+  [/^#\/impostazioni\/schede$/, viewTemplates, 'impostazioni'],
+  [/^#\/impostazioni\/esercizi$/, viewExerciseSettings, 'impostazioni'],
+  [/^#\/impostazioni\/palestre$/, viewGyms, 'impostazioni'],
   [/^#\/impostazioni\/scheda\/(.+)$/, viewTemplateEdit, 'impostazioni'],
 ];
 
@@ -513,7 +471,14 @@ function render({ keepScroll = false } = {}) {
   document.body.classList.toggle('in-session', tab === 'session');
   document.body.classList.toggle('in-overview', tab === 'panoramica');
   syncWakeLock(tab === 'session');
-  for (const a of document.querySelectorAll('#tabbar a')) a.classList.toggle('active', a.dataset.tab === tab);
+  for (const a of document.querySelectorAll('#tabbar a')) {
+    a.classList.toggle('active', a.dataset.tab === tab);
+    if (a.dataset.tab === tab) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
+    if (a.dataset.tab === 'impostazioni') {
+      a.classList.toggle('dot', backupOld());
+      a.setAttribute('aria-label', backupOld() ? 'Impostazioni, backup da rifare' : 'Impostazioni');
+    }
+  }
   const nodes = [view(...args)].flat(Infinity).filter(Boolean);
   if (tab === 'session') {
     // The session screen never scrolls the page: only the list area scrolls and the input
@@ -530,6 +495,19 @@ function render({ keepScroll = false } = {}) {
     window.scrollTo(0, keepScroll ? y : 0);
   }
   fitPanelPadding();
+}
+
+// Going back returns to where the page was scrolled; going forward starts from the top.
+const navStack = [location.hash || '#/'];
+const scrollAt = new Map();
+function navigate() {
+  const to = location.hash || '#/', from = navStack.at(-1);
+  if (!document.body.classList.contains('in-session')) scrollAt.set(from, window.scrollY);
+  const back = navStack.length > 1 && navStack.at(-2) === to;
+  if (back) navStack.pop(); else if (to !== from) navStack.push(to);
+  chartMetric = 'e1rm';
+  render();
+  if (back && !document.body.classList.contains('in-session')) window.scrollTo(0, scrollAt.get(to) ?? 0);
 }
 
 const go = (hash) => { if (location.hash === hash) render(); else location.hash = hash; };
@@ -557,12 +535,15 @@ function viewHome() {
   }
 
   const tpls = D.templatesOf(gymId);
-  if (!tpls.length) out.push(h('div', { class: 'empty-state' }, 'Nessuna scheda per questa palestra. Creane una in Impostazioni.'));
+  if (!tpls.length) out.push(h('div', { class: 'empty-state' }, 'Nessuna scheda per questa palestra. Creane una in Impostazioni › Schede.'));
   for (const t of tpls) {
-    const lastSess = D.sessionsSorted().find((s) => s.templateId === t.id && s.finishedAt);
+    const done = D.sessionsSorted().filter((s) => s.finishedAt);
+    const lastSess = done.find((s) => s.templateId === t.id);
+    const other = done.find((s) => kindOf(s) === kindOf({ templateName: t.name }));   // same kind of workout, any gym
+    const elsewhere = other && other.gymId !== gymId && other.startedAt > (lastSess?.startedAt ?? 0);
     out.push(h('button', { class: 'template-btn', onclick: () => startSession(t) },
       h('span', null, t.name, h('small', null,
-        `${t.items.length} esercizi · ${lastSess ? 'ultima ' + fmtDate(lastSess.startedAt) : 'mai fatta'}`)),
+        `${t.items.length} esercizi · ${elsewhere ? `ultima ${fmtDate(other.startedAt)} a ${gymName(other.gymId)}` : lastSess ? 'ultima ' + fmtDate(lastSess.startedAt) : 'mai fatta'}`)),
       h('span', { class: 'chev' })));
   }
   out.push(h('button', { class: 'btn ghost block', onclick: () => startSession(null) }, '+ Sessione libera'));
@@ -585,7 +566,7 @@ async function startFromScratch() {
   ['Push', 'Pull', 'Legs'].forEach((name, i) => ops.push({ store: 'templates', put: { id: uid(), gymId: gym.id, name, order: i, items: [] } }));
   ops.push({ store: 'meta', put: { key: 'currentGymId', value: gym.id } });
   await D.write(ops);
-  toast('Fatto. Aggiungi gli esercizi alle schede in Impostazioni.');
+  toast('Fatto. Aggiungi gli esercizi in Impostazioni › Schede.');
   render();
 }
 
@@ -978,33 +959,19 @@ function viewSummary(id) {
   if (!sess) return viewHome();
   const sets = D.setsOf(id);
   const last = S.meta.lastBackupAt;
-  const mins = sess.finishedAt ? Math.max(1, Math.round((sess.finishedAt - sess.startedAt) / 60000)) : null;
+  const row = allRows().find((r) => r.session.id === id);
+  const mins = row.minutes == null ? null : Math.max(1, Math.round(row.minutes));
   const dur = mins == null ? '–' : mins >= 60 ? `${Math.floor(mins / 60)}h ${String(mins % 60).padStart(2, '0')}` : `${mins} min`;
 
-  // Per exercise: best work set today vs last time (estimated 1RM, same measure as the charts).
+  // Per exercise: first working set today against last time, the same rule as in the Storico.
   const rows = [];
-  let better = 0;
-  const recs = computeRecords().get(id);
+  const better = row.up;
   for (const it of sess.items) {
-    const ex = S.exercises.get(it.exerciseId);
-    const today = workSets(D.setsOf(id, it.exerciseId));
-    if (!ex || !today.length) continue;
-    const best = isTB(ex) ? today[0] : [...today].sort((x, y) => e1rm(y) - e1rm(x))[0];
-    const prev = workSets(D.lastTime(ex.id, id)?.sets ?? []);
-    let chip = h('span', { class: 'pill' }, 'nuovo');
-    if (prev.length) {
-      const pb = isTB(ex) ? prev[0] : [...prev].sort((x, y) => e1rm(y) - e1rm(x))[0];
-      const d = e1rm(best) - e1rm(pb);
-      const pct = pb && e1rm(pb) ? Math.round((d / e1rm(pb)) * 100) : 0;
-      if (d > 0.05) { better++; chip = h('span', { class: 'pill up' }, `↑ ${pct ? `+${pct}%` : 'meglio'}`); }
-      else if (d < -0.05) chip = h('span', { class: 'pill down' }, `↓ ${pct}%`);
-      else chip = h('span', { class: 'pill' }, '= uguale');
-    }
-    rows.push(h('li', null,
-      h('div', { class: 'grow' }, h('div', { style: 'font-weight:700' }, ex.name),
-        h('div', { class: 'small muted' }, `${today.length} serie · migliore ${fmtSet(best)}`),
-        recs?.get(ex.id) ? h('div', { style: 'margin-top:4px' }, recordPill(recs.get(ex.id))) : null),
-      chip));
+    const ex = S.exercises.get(it.exerciseId), r = row.rows.find((x) => x.exId === it.exerciseId);
+    if (!ex || !r) continue;
+    rows.push(h('li', null, cmpMark(r.cmp),
+      h('div', { class: 'grow' }, h('div', { class: 'ttl' }, ex.name, row.recs.has(ex.id) ? recPill('record') : null),
+        h('div', { class: 'small muted' }, r.prev ? `${r.cmp === 'reset' ? 'Peso scalato: ' : ''}${fmtSet(r.first)}, prima ${fmtSet(r.prev)}` : `${fmtSet(r.first)}, prima volta`))));
   }
   const skipped = sess.items.filter((it) => !it.optional && !D.setsOf(id, it.exerciseId).length).map((it) => exName(it.exerciseId));
   const headline = better ? `${better} ${better === 1 ? 'esercizio migliorato' : 'esercizi migliorati'} rispetto all'ultima volta 💪` : 'Allenamento registrato. Costanza prima di tutto.';
@@ -1017,7 +984,7 @@ function viewSummary(id) {
       h('div', { class: 'card' }, h('b', null, dur), h('span', null, 'durata')),
       h('div', { class: 'card' }, h('b', null, new Set(sets.map((s) => s.exerciseId)).size), h('span', null, 'esercizi')),
       h('div', { class: 'card' }, h('b', null, workSets(sets).length), h('span', null, 'serie di lavoro')),
-      h('div', { class: 'card' }, h('b', null, Math.round(volume(sets))), h('span', null, 'kg di volume'))),
+      h('div', { class: 'card' }, h('b', null, row.recs.size), h('span', null, 'record'))),
     rows.length ? [h('h3', null, 'Esercizi'), h('ul', { class: 'list' }, rows)] : null,
     skipped.length ? h('p', { class: 'small muted' }, `Non fatti: ${skipped.join(', ')}.`) : null,
     h('div', { class: 'card stack' },
@@ -1147,106 +1114,344 @@ function editExercise(ex, { showArchive = false } = {}) {
 
 // ============================================================ History
 
+const DAY = 86400000;
+const dm = (t) => new Date(t).toLocaleDateString('it-CH', { day: 'numeric', month: 'short' });
+const num1 = (v) => fmtW(Math.round(v * 10) / 10);
+const dayStart = (t) => new Date(t).setHours(0, 0, 0, 0);
+const daysAgo = (t) => Math.round((dayStart(Date.now()) - dayStart(t)) / DAY);
+const agoText = (t) => { const d = daysAgo(t); return d <= 0 ? 'oggi' : d === 1 ? 'ieri' : `${d} giorni fa`; };
+const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+const gymName = (id) => S.gyms.get(id)?.name ?? '';
+
+// The log in the shape of a backup, without the running session: half a workout must not count as a whole one.
+const liveData = () => ({
+  exportedAt: new Date().toISOString(),
+  data: {
+    gyms: D.gyms(), exercises: [...S.exercises.values()], templates: [...S.templates.values()],
+    sessions: [...S.sessions.values()].filter((s) => s.finishedAt), sets: [...S.sets.values()],
+  },
+});
+const liveAnalysis = (weeks = 4) => analyse(liveData(), weeks, { live: true });
+const allRows = () => sessionRows([...S.sessions.values()], indexSets(S.sets.values()), S.exercises);
+
+const CMP = {   // symbol, tone, words for VoiceOver
+  up: ['↑', 'up', 'meglio'], same: ['=', '', 'uguale'], reset: ['↓', '', 'peso scalato'], down: ['↓', 'down', 'peggio'], new: ['•', '', 'prima volta'],
+};
+const cmpMark = (c) => h('span', { class: `cmp ${CMP[c][1]}`, role: 'img', 'aria-label': CMP[c][2] }, CMP[c][0]);
+const recPill = (text) => h('span', { class: 'pill pr' }, icon('trophy', 13), text);
+
+const TREND = {   // label, tone
+  sale: ['Cresce', 'good'], stabile: ['Stabile', ''], fermo: ['Fermo', 'warn'], calo: ['In calo', 'bad'], pochi: ['Pochi dati', ''], pausa: ['In pausa', ''],
+};
+const trendTag = (t) => h('span', { class: `ov-tag ${TREND[t][1]}` }, TREND[t][0]);
+
+const noSessions = () => h('div', { class: 'empty-state' }, h('p', null, 'Qui vedrai come stanno andando gli allenamenti, dopo la prima sessione.'),
+  h('button', { class: 'btn primary', onclick: () => go('#/') }, 'Vai ad Allena'));
+
 function viewHistory() {
-  const out = [h('h1', null, 'Storico'),
-    h('div', { style: 'margin-bottom:14px' }, seg([{ value: 'sessioni', label: 'Sessioni' }, { value: 'esercizi', label: 'Esercizi' }, { value: 'muscoli', label: 'Muscoli' }],
-      historyTab, (v) => { historyTab = v; render(); }))];
+  const body = { andamento: viewTrend, sedute: viewSessions, esercizi: viewExercises }[historyTab]();
+  return [h('h1', null, 'Storico'),
+    h('div', { style: 'margin-bottom:14px' }, seg([{ value: 'andamento', label: 'Andamento' }, { value: 'sedute', label: 'Sedute' }, { value: 'esercizi', label: 'Esercizi' }],
+      historyTab, (v) => { historyTab = v; render(); })),
+    body];
+}
+const openTab = (tab) => { historyTab = tab; render(); };
 
-  if (historyTab === 'sessioni') {
-    const list = D.sessionsSorted();
-    if (!list.length) return [...out, h('div', { class: 'empty-state' }, 'Ancora nessuna sessione.')];
-    const recs = computeRecords();
-    out.push(h('ul', { class: 'list' }, list.map((s) => {
-      const sets = D.setsOf(s.id);
-      const nRec = recs.get(s.id)?.size ?? 0;
-      return h('li', { class: 'tap', onclick: () => go(`#/storico/sessione/${s.id}`) },
-        h('div', { class: 'grow' },
-          h('div', { style: 'font-weight:700' }, s.templateName, s.finishedAt ? '' : ' · in corso'),
-          h('div', { class: 'small muted' }, `${fmtDate(s.startedAt)} · ${S.gyms.get(s.gymId)?.name ?? ''} · ${workSets(sets).length} serie`)),
-        nRec ? h('span', { class: 'pill pr' }, `🏆 ${nRec}`) : null,
-        h('span', { class: 'chev' }));
-    })));
-    return out;
+// ------------------------------------------------------------ Andamento
+
+const cardHead = (title, side) => h('div', { class: 'card-head' }, h('h2', null, title), side ? h('span', { class: 'small muted' }, side) : null);
+const moreBtn = (label, onclick) => h('button', { class: 'more-btn', onclick }, label, icon('next', 16));
+
+function viewTrend() {
+  const a = liveAnalysis();
+  if (!a) return noSessions();
+  return [weekCard(a), consistencyCard(a), liftsCard(a), musclesCard(a), durationCard(a)];
+}
+
+function weekCard(a) {
+  const goal = D.goals().week;
+  const week = a.cols.at(-1);
+  const n = a.calendar.reduce((t, r) => t + r.cells.at(-1).length, 0);
+  const kinds = a.calendar.filter((r) => r.planned).map((r) => ({ kind: r.kind, lastAt: r.lastAt, done: r.lastAt >= week.start }));
+  const todo = kinds.filter((k) => !k.done).sort((x, y) => x.lastAt - y.lastAt);
+  const oldest = todo.length > 1 || kinds.length === todo.length ? todo[0] : null;
+  return h('section', { class: 'card' },
+    cardHead('Questa settimana', n >= goal ? 'obiettivo raggiunto' : null),
+    h('p', { class: 'hero' }, h('b', null, n), ` di ${goal} sedute`),
+    h('ul', { class: 'kinds' }, kinds.map((k) => h('li', { class: k.done ? 'done' : k === oldest ? 'late' : '' },
+      h('b', null, k.done ? icon('check', 15) : null, k.kind),
+      h('span', null, k.done ? `fatta ${agoText(k.lastAt)}` : agoText(k.lastAt))))));
+}
+
+function consistencyCard(a) {
+  const goal = D.goals().week;
+  const cols = a.cols.slice(-8), from = a.cols.length - cols.length;
+  const closed = byWeek(allRows(), Date.now()).filter((w) => !w.open).slice(0, 4);
+  const hit = closed.filter((w) => w.count >= goal).length;
+  const month = (t) => new Date(t).toLocaleDateString('it-CH', { month: 'short' });
+  const grid = `grid-template-columns:44px repeat(${cols.length}, minmax(0, 1fr))`;
+  return h('section', { class: 'card tap', onclick: () => openTab('sedute') },
+    cardHead('Costanza', `ultime ${cols.length} settimane`),
+    h('div', { class: 'ov-cal', style: grid, 'aria-hidden': 'true' }, h('span'), cols.map((c, i) => h('span', { class: 'wk' },
+      h('small', null, i === 0 || month(c.start) !== month(cols[i - 1].start) ? month(c.start) : ' '), c.open ? 'ora' : new Date(c.start).getDate()))),
+    a.calendar.filter((r) => r.planned).map((r) => h('div', { class: 'ov-cal', style: grid }, h('b', null, r.kind),
+      r.cells.slice(from).map((days, i) => h('span', {
+        class: `ov-cell ${days.length ? 'on' : cols[i].open ? 'open' : ''}`, role: 'img',
+        'aria-label': `${r.kind}, settimana del ${dm(cols[i].start)}: ${days.length ? days.map(fmtDate).join(', ') : cols[i].open ? 'in corso' : 'saltata'}`,
+      }, days.length > 1 ? `${days.length}×` : days.length ? icon('check', 14) : cols[i].open ? '' : '–')))),
+    h('p', { class: 'small muted foot' }, a.fullWeeks
+      ? `${num1(a.perWeek)} sedute a settimana · obiettivo raggiunto in ${hit} delle ultime ${closed.length}`
+      : 'Le medie partono dalla prima settimana completa.'));
+}
+
+// "Leg curl, Hip thrust (Biasca), +2": the gym only where the same name appears twice.
+function liftNames(rows, max = 3) {
+  const name = (r) => (rows.filter((x) => x.ex.name === r.ex.name).length > 1 ? `${r.ex.name} (${r.gymName})` : r.ex.name);
+  return rows.slice(0, max).map(name).join(', ') + (rows.length > max ? ` +${rows.length - max}` : '');
+}
+
+function liftsCard(a) {
+  const active = a.rows.filter((r) => r.trend !== 'pausa');
+  if (!active.length) return null;
+  const open = (f) => { exFilter = f; exGym = 'all'; exQuery = ''; openTab('esercizi'); };
+  const of = (t) => active.filter((r) => r.trend === t);
+  const parts = [['sale', 'crescono', 'cresce'], ['stabile', 'stabili', 'stabile'], ['fermo', 'fermi', 'fermo'], ['calo', 'in calo', 'in calo'], ['pochi', 'con pochi dati', 'con pochi dati']]
+    .map(([k, many, one]) => ({ k, n: of(k).length, label: of(k).length === 1 ? one : many })).filter((p) => p.n);
+  const line = (filter, tone, title, rows) => (rows.length ? h('button', { class: 'lift-line', onclick: () => open(filter) },
+    h('span', { class: `lift-n ${tone}` }, rows.length),
+    h('span', { class: 'grow' }, h('b', null, title), h('span', { class: 'small muted' }, liftNames(rows))), icon('next', 16)) : null);
+  const still = of('fermo').sort((x, y) => y.sinceBest - x.sinceBest);
+  return h('section', { class: 'card' },
+    cardHead('Esercizi', `${active.length} attivi`),
+    h('div', { class: 'stack-bar', 'aria-hidden': 'true' }, parts.map((p) => h('i', { class: p.k, style: `flex-grow:${p.n}` }))),
+    h('ul', { class: 'legend' }, parts.map((p) => h('li', null, h('i', { class: p.k }), h('b', null, p.n), ` ${p.label}`))),
+    line('calo', 'bad', 'In calo', of('calo')),
+    line('fermo', 'warn', 'Fermi da almeno 3 sedute', still),
+    line('max', 'good', 'Al massimo del range', active.filter((r) => r.atMax)));
+}
+
+const SIDE_MUSCLES = ['addome', 'lombari', 'adduttori', 'altro'];   // not worth a spot in the short list
+const muscleRows = (a) => a.muscles.filter((m) => m.plan || m.direct)
+  .map((m) => ({ ...m, share: m.plan ? m.direct / m.plan : 1 })).sort((x, y) => x.share - y.share || x.direct - y.direct);
+const muscleRow = (m, detail = false) => h('li', null,
+  h('div', { class: 'row between' }, h('b', null, m.label),
+    h('span', { class: 'stat' }, h('b', null, num1(m.direct)), h('span', { class: 'muted' }, m.plan ? ` su ${num1(m.plan)}` : ' fuori scheda'))),
+  h('div', { class: 'meter' }, h('i', { style: `width:${Math.min(100, m.share * 100).toFixed(1)}%` })),
+  detail ? h('div', { class: 'small muted' }, `${num1(m.perWeek)} sedute a settimana${m.indirect ? ` · +${num1(m.indirect)} serie indirette` : ''}`) : null);
+
+function musclesCard(a) {
+  if (!a.fullWeeks) return null;
+  const rows = muscleRows(a).filter((m) => !SIDE_MUSCLES.includes(m.key)).slice(0, 5);
+  if (!rows.length) return null;
+  return h('section', { class: 'card' }, cardHead('Muscoli più indietro', `media ${a.weeks} settimane`),
+    h('p', { class: 'small muted' }, 'Serie a settimana rispetto a un giro completo delle tue schede.'),
+    h('ul', { class: 'meters' }, rows.map((m) => muscleRow(m))),
+    moreBtn('Tutti i muscoli', () => go('#/storico/muscoli')));
+}
+
+function durationCard(a) {
+  if (!a.duration.length) return null;
+  const max = D.goals().minutes;
+  return h('section', { class: 'card' }, cardHead('Durata tipica', `limite ${max} min`),
+    h('div', { class: 'tiles' }, a.duration.map((d) => { const m = Math.round(d.median); return h('div', { class: m > max ? 'over' : '' },
+      h('b', null, m, h('small', null, ' min')), h('span', null, d.kind, m > max ? ` · +${m - max}` : '')); })),
+    h('p', { class: 'small muted foot' }, 'Dall\'inizio all\'ultima serie registrata.'));
+}
+
+function viewMuscles() {
+  const a = liveAnalysis(muscleWeeks);
+  const head = [backBtn('Storico', '#/storico'), h('h1', null, 'Muscoli')];
+  if (!a || !a.fullWeeks) return [...head, h('div', { class: 'empty-state' }, 'Le medie partono dalla prima settimana completa.')];
+  return [...head,
+    h('div', { style: 'margin-bottom:10px' }, seg([4, 8, 12].map((w) => ({ value: w, label: `${w} sett.` })), muscleWeeks, (v) => { muscleWeeks = v; render({ keepScroll: true }); })),
+    h('p', { class: 'small muted' }, `Serie dirette a settimana, media di ${plural(a.weeks, 'settimana completa', 'settimane complete')} (${dm(a.from)} – ${dm(a.to)}), tutte le palestre.${a.weeks < muscleWeeks ? ' Lo storico non è più lungo.' : ''}`),
+    h('ul', { class: 'card meters' }, muscleRows(a).map((m) => muscleRow(m, true))),
+    h('p', { class: 'small muted' }, 'Barra piena: quanto prevede un giro completo delle schede, contato sulla seduta più completa tra le ultime 3 di ogni tipo. Le indirette (per esempio i tricipiti nella panca) valgono mezza serie.'),
+    a.unknown.length ? h('p', { class: 'small muted' }, `Da classificare: ${a.unknown.join(', ')}. Scegli il gruppo in Impostazioni › Esercizi.`) : null];
+}
+
+// ------------------------------------------------------------ Sedute
+
+const WEEKS_SHOWN = 8;
+
+function sessionItem(r) {
+  const s = r.session, d = new Date(s.startedAt);
+  const mins = r.minutes == null ? null : `${Math.max(1, Math.round(r.minutes))} min`;
+  return h('li', { class: 'tap', onclick: () => go(`#/storico/sessione/${s.id}`) },
+    h('div', { class: 'datebox' }, h('b', null, d.getDate()), d.toLocaleDateString('it-CH', { weekday: 'short' })),
+    h('div', { class: 'grow' },
+      h('div', { class: 'ttl' }, s.templateName, s.finishedAt ? null : h('span', { class: 'pill up' }, 'in corso'), r.recs.size ? recPill(r.recs.size) : null),
+      h('div', { class: 'small muted one-line' }, [mins, `${r.sets} serie`, gymName(s.gymId)].filter(Boolean).join(' · '))),
+    h('div', { class: 'cmps' },
+      h('div', null, [['up', r.up], ['same', r.same], ['down', r.down]].filter(([, n]) => n).map(([c, n]) => h('span', { class: 'cmp-n' }, n, cmpMark(c))))));
+}
+
+function viewSessions() {
+  const rows = allRows();
+  if (!rows.length) return noSessions();
+  const goal = D.goals().week;
+  const planned = [...new Set([...S.templates.values()].sort((a, b) => (a.order ?? 0) - (b.order ?? 0)).map((t) => kindOf({ templateName: t.name })))];
+  const kinds = [...planned, ...new Set(rows.map((r) => r.kind).filter((k) => !planned.includes(k)))].filter((k) => rows.some((r) => r.kind === k));
+  if (!kinds.includes(sessKind)) sessKind = 'all';
+  const out = [kinds.length > 1 ? chips([['all', 'Tutte'], ...kinds.map((k) => [k, k])], sessKind, (v) => { sessKind = v; weeksShown = WEEKS_SHOWN; render(); }) : null];
+
+  let groups;
+  if (sessKind === 'all') {
+    groups = byWeek(rows, Date.now()).map((w) => {
+      const missing = w.open ? [] : planned.filter((k) => kinds.includes(k) && !w.items.some((r) => r.kind === k));
+      const end = new Date(w.end - DAY / 2);
+      const days = new Date(w.start).getMonth() === end.getMonth() ? `${new Date(w.start).getDate()} – ${dm(end)}` : `${dm(w.start)} – ${dm(end)}`;
+      return { title: w.open ? 'Questa settimana' : days, side: `${w.count} di ${goal}`, ok: w.count >= goal,
+        note: missing.length && w.items.length ? `senza ${missing.join(' e ')}` : null, items: w.items };
+    });
+  } else {
+    const byMonth = new Map();
+    for (const r of rows.filter((x) => x.kind === sessKind)) {
+      const k = new Date(r.session.startedAt).toLocaleDateString('it-CH', { month: 'long', year: 'numeric' });
+      if (!byMonth.has(k)) byMonth.set(k, []);
+      byMonth.get(k).push(r);
+    }
+    groups = [...byMonth].map(([title, items]) => ({ title, side: plural(items.length, 'seduta', 'sedute'), items }));
   }
-
-  if (historyTab === 'muscoli') return [...out, ...viewMuscleVolume()];
-
-  out.push(gymSeg());
-  const gymId = currentGymId();
-  const exs = D.exercisesOf(gymId);
-  if (!exs.length) return [...out, h('div', { class: 'empty-state' }, 'Nessun esercizio in questa palestra.')];
-  for (const [k, list] of byMuscle(exs)) out.push(h('h3', null, MUSCLE_LABEL[k]), h('ul', { class: 'list' }, list.map((e) => {
-    const last = D.lastTime(e.id);
-    const best = last ? workSets(last.sets).sort((a, b) => b.weight - a.weight || b.reps - a.reps)[0] : null;
-    return h('li', { class: 'tap', onclick: () => go(`#/storico/esercizio/${e.id}`) },
-      h('div', { class: 'grow' },
-        h('div', { style: 'font-weight:700' }, e.name),
-        h('div', { class: 'small muted' }, last ? `${fmtDate(last.session.startedAt)}${best ? ' · top ' + fmtSet(best) : ''}` : 'mai fatto')),
-      h('span', { class: 'chev' }));
-  })));
-  const archived = D.exercisesOf(gymId, { archived: true });
-  if (archived.length) {
-    out.push(h('h3', null, 'Archiviati'), h('ul', { class: 'list' }, archived.map((e) =>
-      h('li', { class: 'tap', onclick: () => go(`#/storico/esercizio/${e.id}`) }, h('span', { class: 'grow muted' }, e.name), h('span', { class: 'chev' })))));
+  for (const g of groups.slice(0, weeksShown)) {
+    out.push(h('div', { class: 'grp' }, h('b', null, g.title), g.note ? h('span', null, g.note) : null, h('span', { class: `side ${g.ok ? 'ok' : ''}` }, g.side)),
+      g.items.length ? h('ul', { class: 'list' }, g.items.map(sessionItem)) : h('p', { class: 'small muted none' }, g.title === 'Questa settimana' ? 'Ancora nessuna seduta.' : 'Nessuna seduta.'));
   }
+  if (groups.length > weeksShown) out.push(h('button', { class: 'btn ghost block', style: 'margin-top:14px', onclick: () => { weeksShown += WEEKS_SHOWN; render({ keepScroll: true }); } }, 'Mostra altre'));
+  out.push(h('p', { class: 'small muted foot' }, '↑ meglio, = uguale, ↓ peggio: prima serie di ogni esercizio rispetto alla volta prima. Coppa: peso mai sollevato prima restando nel range.'));
   return out;
+}
+
+const chips = (options, value, onChange) => h('div', { class: 'chips' }, options.map(([v, l]) =>
+  h('button', { class: v === value ? 'on' : '', 'aria-pressed': String(v === value), onclick: () => onChange(v) }, l)));
+
+// ------------------------------------------------------------ Esercizi
+
+function viewExercises() {
+  const a = liveAnalysis();
+  const gyms = D.gyms();
+  if (exGym !== 'all' && !S.gyms.has(exGym)) exGym = 'all';
+  const list = h('div');
+  const draw = () => {
+    const q = exQuery.trim().toLowerCase();
+    const inScope = (e) => (exGym === 'all' || e.gymId === exGym) && (!q || e.name.toLowerCase().includes(q));
+    const rows = (a?.rows ?? []).filter((r) => inScope(r.ex));
+    const byId = new Map(rows.map((r) => [r.ex.id, r]));
+    const others = [...S.exercises.values()].filter((e) => inScope(e) && !byId.has(e.id)).sort(byName);
+    const item = (e) => {
+      const r = byId.get(e.id);
+      return h('li', { class: 'tap', onclick: () => go(`#/storico/esercizio/${e.id}`) },
+        h('div', { class: 'grow' }, h('div', { class: 'ttl' }, e.name),
+          h('div', { class: 'small muted' }, [r ? `${fmtSet(r.top)} · ${dm(r.lastAt)}` : null, exGym === 'all' && gyms.length > 1 ? gymName(e.gymId) : null].filter(Boolean).join(' · '))),
+        r && r.trend !== 'pausa' ? h('div', { class: 'ex-side' }, h('div', null, r.atMax ? h('span', { class: 'ov-tag good' }, 'Max range') : null, trendTag(r.trend)), spark(r.points)) : null);
+    };
+    const fold = (title, exs) => (exs.length ? h('details', { class: 'fold', open: !!q }, h('summary', null, title, h('span', { class: 'muted' }, exs.length), icon('chevron', 18)),
+      h('ul', { class: 'list' }, exs.map(item))) : null);
+    const active = rows.filter((r) => r.trend !== 'pausa' && (exFilter === 'all' || (exFilter === 'max' ? r.atMax : r.trend === exFilter))).map((r) => r.ex).sort(byName);
+    const groups = byMuscle(active).map(([k, exs]) => [h('h3', null, MUSCLE_LABEL[k]), h('ul', { class: 'list' }, exs.map(item))]);
+    const folds = exFilter === 'all' ? [
+      fold('In pausa', rows.filter((r) => r.trend === 'pausa').map((r) => r.ex).sort(byName)),
+      fold('Mai fatti', others.filter((e) => !e.archived)), fold('Archiviati', others.filter((e) => e.archived))] : [];
+    const empty = !active.length && !folds.some(Boolean);
+    list.replaceChildren(...[groups, empty ? h('div', { class: 'empty-state' }, 'Nessun esercizio con questi filtri.') : null, folds].flat(Infinity).filter(Boolean));
+  };
+  draw();
+  return [
+    h('div', { class: 'search' }, icon('search', 18), h('input', { class: 'input', type: 'search', placeholder: 'Cerca un esercizio', 'aria-label': 'Cerca un esercizio', value: exQuery, oninput: (e) => { exQuery = e.target.value; draw(); } })),
+    gyms.length > 1 ? h('div', { style: 'margin:10px 0' }, seg([{ value: 'all', label: 'Tutte' }, ...gyms.map((g) => ({ value: g.id, label: g.name }))], exGym, (v) => { exGym = v; render({ keepScroll: true }); })) : null,
+    chips([['all', 'Tutti'], ['sale', 'Crescono'], ['max', 'Max range'], ['stabile', 'Stabili'], ['fermo', 'Fermi'], ['calo', 'In calo']], exFilter, (v) => { exFilter = v; render({ keepScroll: true }); }),
+    list,
+  ];
+}
+
+// ------------------------------------------------------------ Session detail
+
+const backBtn = (label, hash) => h('button', { class: 'back-btn', onclick: () => (navStack.length > 1 ? history.back() : go(hash)) }, icon('back', 20), label);
+const setsLine = (sets) => workSets(sets).map((s) => `${s.reps} × ${fmtW(s.weight)}`).join('  ·  ');
+
+// One closed line per block of sets; a tap opens the rows, where each set can be edited.
+function setsFold(key, ex, sets, summary) {
+  const roles = rolesOf(ex, sets);
+  const notes = sets.filter((s) => s.note).map((s) => s.note);
+  return h('details', { class: 'sets-fold', open: openFolds.has(key), ontoggle: (e) => { if (e.target.open) openFolds.add(key); else openFolds.delete(key); } },
+    h('summary', null, h('div', { class: 'grow' }, summary, h('div', { class: 'line' }, setsLine(sets) || 'solo avvicinamento'),
+      notes.length ? h('div', { class: 'notes' }, notes.join(' · ')) : null), icon('chevron', 18)),
+    h('ul', { class: 'sets' }, sets.map((s, i) => setRow(s, i, { onTap: () => editSet(s), role: roles[i] }))));
 }
 
 function viewSessionDetail(id) {
   const sess = S.sessions.get(id);
-  if (!sess) return h('div', { class: 'empty-state' }, 'Sessione non trovata.');
+  if (!sess) return [backBtn('Storico', '#/storico'), h('div', { class: 'empty-state' }, 'Sessione non trovata.')];
+  const r = allRows().find((x) => x.session.id === id);
   const sets = D.setsOf(id);
   const order = [...new Set([...sess.items.map((i) => i.exerciseId), ...sets.map((s) => s.exerciseId)])]
     .filter((exId) => sets.some((s) => s.exerciseId === exId));
-  const recs = computeRecords().get(id);
+  const mins = r.minutes == null ? '–' : Math.max(1, Math.round(r.minutes));
   return [
-    h('button', { class: 'btn ghost small', onclick: () => history.back() }, '‹ Indietro'),
+    h('div', { class: 'row between' }, backBtn('Storico', '#/storico'),
+      h('button', { class: 'icon-btn plain', 'aria-label': 'Altre azioni', onclick: () => sessionMenu(sess, sets) }, icon('more'))),
     h('h1', null, sess.templateName),
-    h('p', { class: 'muted' }, `${fmtDateLong(sess.startedAt)} · ${S.gyms.get(sess.gymId)?.name ?? ''}`),
+    h('p', { class: 'muted sub' }, `${fmtDateLong(sess.startedAt)} · ${gymName(sess.gymId)}`),
     !sess.finishedAt ? h('button', { class: 'btn primary block', onclick: () => go('#/sessione') }, 'Riprendi sessione') : null,
     h('div', { class: 'stats' },
-      h('div', { class: 'card' }, h('b', null, order.length), h('span', null, 'esercizi')),
-      h('div', { class: 'card' }, h('b', null, workSets(sets).length), h('span', null, 'serie di lavoro')),
-      h('div', { class: 'card' }, h('b', null, Math.round(volume(sets))), h('span', null, 'kg di volume'))),
+      h('div', { class: 'card' }, h('b', null, mins), h('span', null, 'minuti')),
+      h('div', { class: 'card' }, h('b', null, r.sets), h('span', null, 'serie di lavoro')),
+      h('div', { class: 'card' }, h('b', null, r.recs.size), h('span', null, 'record'))),
     sess.note ? h('p', { class: 'small muted' }, sess.note) : null,
-    order.map((exId) => [
-      h('h3', { class: 'ex-h' }, exName(exId), recordPill(recs?.get(exId))),
-      h('div', { class: 'card', style: 'padding:6px 4px' }, h('ul', { class: 'sets' },
-        ((list, roles) => list.map((s, i) => setRow(s, i, { onTap: () => editSet(s), role: roles[i] })))(
-          sets.filter((s) => s.exerciseId === exId), rolesOf(S.exercises.get(exId), sets.filter((s) => s.exerciseId === exId))))),
-    ]),
-    h('div', { style: 'margin-top:24px' }, h('button', { class: 'btn danger block', onclick: async () => {
-      if (!confirm(`Eliminare questa sessione e le sue ${sets.length} serie? Non si può annullare.`)) return;
-      const ops = sets.map((s) => ({ store: 'sets', del: s.id }));
-      ops.push({ store: 'sessions', del: id });
-      if (S.meta.activeSessionId === id) ops.push({ store: 'meta', del: 'activeSessionId' });
-      await D.write(ops);
-      go('#/storico');
-    } }, 'Elimina sessione')),
+    h('div', { class: 'list folds' }, order.map((exId) => {
+      const ex = S.exercises.get(exId), row = r.rows.find((x) => x.exId === exId);
+      return setsFold(`${id}|${exId}`, ex, sets.filter((s) => s.exerciseId === exId), [
+        h('div', { class: 'ttl' }, row ? cmpMark(row.cmp) : null, exName(exId), r.recs.has(exId) ? recPill('record') : null),
+        row?.prev ? h('div', { class: 'small muted' }, `${row.cmp === 'reset' ? 'Peso scalato: ' : ''}prima ${fmtSet(row.prev)}`) : null]);
+    })),
+    h('p', { class: 'small muted foot' }, 'Tocca un esercizio per vedere e modificare le serie. Il confronto è sulla prima serie di lavoro.'),
   ];
 }
 
+function sessionMenu(sess, sets) {
+  sheet((close) => [
+    h('h2', null, `${sess.templateName} · ${fmtDate(sess.startedAt)}`),
+    h('div', { class: 'stack' },
+      h('button', { class: 'btn danger block', onclick: async () => {
+        if (!confirm(`Eliminare questa sessione e le sue ${sets.length} serie? Non si può annullare.`)) return;
+        const ops = sets.map((s) => ({ store: 'sets', del: s.id }));
+        ops.push({ store: 'sessions', del: sess.id });
+        if (S.meta.activeSessionId === sess.id) ops.push({ store: 'meta', del: 'activeSessionId' });
+        await D.write(ops);
+        close(); go('#/storico');
+      } }, 'Elimina sessione'),
+      h('button', { class: 'btn block', onclick: close }, 'Annulla')),
+  ]);
+}
+
+// ------------------------------------------------------------ Exercise detail
+
 function viewExercise(id) {
   const ex = S.exercises.get(id);
-  if (!ex) return h('div', { class: 'empty-state' }, 'Esercizio non trovato.');
+  if (!ex) return [backBtn('Storico', '#/storico'), h('div', { class: 'empty-state' }, 'Esercizio non trovato.')];
   const hist = D.historyOf(id);
-  const recs = computeRecords();
+  const rows = allRows();
+  const t = liveAnalysis()?.rows.find((r) => r.ex.id === id);
+  const why = !t ? null : t.trend === 'fermo' ? `nessun miglioramento da ${t.sinceBest} sedute`
+    : t.trend === 'pausa' ? `ultima volta ${agoText(t.lastAt)}` : t.trend === 'pochi' ? 'servono almeno 3 sedute'
+    : t.trend === 'calo' ? 'ultime due sedute sotto le precedenti' : null;
+  const shown = showAllHist === id ? hist : hist.slice(0, 8);
   return [
-    h('button', { class: 'btn ghost small', onclick: () => history.back() }, '‹ Indietro'),
-    h('div', { class: 'row between' }, h('h1', { class: 'grow' }, ex.name),
+    h('div', { class: 'row between' }, backBtn('Indietro', '#/storico'),
       h('button', { class: 'btn small', onclick: () => editExercise(ex, { showArchive: true }) }, 'Modifica')),
-    h('p', { class: 'muted small' },
-      `${S.gyms.get(ex.gymId)?.name ?? ''} · ${schemeLabel(ex)}${ex.archived ? ' · archiviato' : ''}`),
+    h('h1', null, ex.name),
+    h('p', { class: 'muted small sub' }, `${gymName(ex.gymId)} · ${schemeLabel(ex)}${ex.archived ? ' · archiviato' : ''}`),
+    t ? h('p', { class: 'tags small muted' }, trendTag(t.trend), t.atMax ? h('span', { class: 'ov-tag good' }, 'Max range') : null, why) : null,
     ex.setupNote ? h('div', { class: 'note-chip setup' }, '⚙︎ ', ex.setupNote) : null,
     ex.nextNote ? h('div', { class: 'note-chip next' }, '→ ', ex.nextNote) : null,
+    hist.length ? exerciseProgress(hist, ex, rows) : h('div', { class: 'empty-state' }, 'Ancora nessuna serie registrata.'),
     hist.length ? nextTimeCard(ex, hist[0], hist[1]) : null,
-    hist.length ? exerciseProgress(hist, ex) : h('div', { class: 'empty-state' }, 'Ancora nessuna serie registrata.'),
-    hist.length ? h('h2', null, 'Storico') : null,
-    hist.map(({ session, sets }) => [
-      h('h3', { class: 'ex-h' }, `${fmtDate(session.startedAt)} · ${session.templateName}`, recordPill(recs.get(session.id)?.get(id))),
-      h('div', { class: 'card', style: 'padding:6px 4px' }, h('ul', { class: 'sets' },
-        ((roles) => sets.map((s, i) => setRow(s, i, { onTap: () => editSet(s), role: roles[i] })))(rolesOf(ex, sets)))),
-    ]),
+    hist.length ? h('h2', null, 'Sedute') : null,
+    hist.length ? h('div', { class: 'list folds' }, shown.map(({ session, sets }) => {
+      const r = rows.find((x) => x.session.id === session.id), row = r?.rows.find((x) => x.exId === id);
+      return setsFold(`ex|${session.id}|${id}`, ex, sets, h('div', { class: 'ttl' }, row ? cmpMark(row.cmp) : null, fmtDate(session.startedAt), r?.recs.has(id) ? recPill('record') : null));
+    })) : null,
+    shown.length < hist.length ? h('button', { class: 'btn ghost block', style: 'margin-top:12px', onclick: () => { showAllHist = id; render({ keepScroll: true }); } }, `Mostra tutte (${hist.length})`) : null,
   ];
 }
 
@@ -1279,186 +1484,182 @@ const e1rm = (set) => (set.weight || 0) * (1 + set.reps / 30);   // Epley
 const heaviest = (sets) => [...sets].sort((a, b) => b.weight - a.weight || b.reps - a.reps)[0];
 const bestE1rmSet = (ex, work) => (isTB(ex) ? work[0] : [...work].sort((a, c) => e1rm(c) - e1rm(a))[0]);
 
+// The views of the chart. All of them compare the exercise with itself, in the same gym.
 const METRICS = {
-  top: {
-    label: 'Serie top', unit: 'kg', decimals: 1,
-    help: (ex) => (isTB(ex) ? 'Il peso della top set (prima serie di lavoro).' : 'Il peso più alto usato in una serie di lavoro.'),
-    point: (work, ex) => { const b = isTB(ex) ? work[0] : heaviest(work); return { y: b.weight, detail: `${b.reps} × ${fmtW(b.weight)} kg` }; },
-  },
   e1rm: {
-    label: '1RM stimato', unit: 'kg', decimals: 1,
-    help: (ex) => `1RM stimato con la formula di Epley: peso × (1 + ripetizioni / 30), sulla ${isTB(ex) ? 'top set' : 'serie migliore'}.`,
-    point: (work, ex) => {
-      const b = bestE1rmSet(ex, work);
-      return { y: e1rm(b), detail: `dalla serie ${b.reps} × ${fmtW(b.weight)} kg` };
-    },
+    label: '1RM', decimals: 1,
+    help: (ex) => `1RM stimato (Epley): peso × (1 + ripetizioni / 30), sulla ${isTB(ex) ? 'top set' : 'serie migliore'}. ${(ex.repMax ?? 0) > 10
+      ? 'Oltre le 10 ripetizioni la stima è poco precisa: guarda la direzione, non il numero.' : 'Può scendere quando sali di peso e fai meno ripetizioni.'}`,
+    point: (work, ex) => { const b = bestE1rmSet(ex, work); return { y: e1rm(b), detail: `dalla serie ${fmtSet(b)}` }; },
+  },
+  reps: {
+    label: 'Ripetizioni',
+    help: () => 'Prima serie di lavoro. Fascia: il tuo range. In alto il peso in kg: quando sali, le ripetizioni ripartono.',
+  },
+  top: {
+    label: 'Serie top', decimals: 1,
+    help: (ex) => (isTB(ex) ? 'Il peso della top set (prima serie di lavoro).' : 'Il peso più alto usato in una serie di lavoro.'),
+    point: (work, ex) => { const b = isTB(ex) ? work[0] : heaviest(work); return { y: b.weight || 0, detail: fmtSet(b) }; },
   },
   volume: {
-    label: 'Volume', unit: 'kg', decimals: 0,
-    help: () => 'Somma di peso × ripetizioni delle serie di lavoro (avvicinamento escluso).',
+    label: 'Volume', decimals: 0,
+    help: () => 'Somma di peso × ripetizioni delle serie di lavoro, avvicinamento escluso.',
     point: (work) => ({ y: volume(work), detail: `${work.length} serie di lavoro` }),
   },
 };
-
 const RANGES = { '3m': 91, '6m': 182, '1a': 365, all: Infinity };
+const REPS_SHOWN = 24;   // more columns than this do not fit on a phone
 
-function exerciseProgress(hist, ex) {
+function exerciseProgress(hist, ex, rows) {
+  const recs = new Map(rows.map((r) => [r.session.id, r.recs]));
+  const isRec = (r) => !!recs.get(r.session.id)?.has(ex.id);
+  const all = hist.slice().reverse().map(({ session, sets }) => ({ session, work: workSets(sets) })).filter((r) => r.work.length);
+  if (!all.length) return null;
+  const inRange = all.flatMap((r) => r.work).filter((s) => s.reps >= (ex.repMin ?? 1));
+  const best = heaviest(inRange.length ? inRange : all.flatMap((r) => r.work));
   const box = h('div');
   const draw = () => {
-    const m = METRICS[chartMetric];
-    const all = hist.slice().reverse()
-      .map(({ session, sets }) => ({ session, work: workSets(sets) }))
-      .filter((r) => r.work.length);
-    // New heaviest weight ever (over the whole history, not just the visible range).
-    const prW = new Map();
-    let maxW = null;
-    for (const r of all) {
-      const w = heaviest(r.work).weight || 0;
-      if (maxW != null && w > maxW + 1e-6) prW.set(r.session.id, w);
-      maxW = Math.max(maxW ?? 0, w);
-    }
-    const cutoff = Date.now() - RANGES[chartRange] * 86400000;
-    const points = all.filter((r) => r.session.startedAt >= cutoff)
-      .map((r) => ({
-        x: r.session.startedAt, ...m.point(r.work, ex),
-        pr: prW.has(r.session.id),
-        badge: prW.has(r.session.id) ? `🏆 Nuovo peso massimo: ${fmtW(prW.get(r.session.id))} kg` : null,
-      }));
-    const anyPr = points.some((p) => p.pr);
-
+    const m = METRICS[chartMetric], reps = chartMetric === 'reps';
+    const period = all.filter((r) => r.session.startedAt >= Date.now() - RANGES[chartRange] * DAY);
+    const shown = reps ? period.slice(-REPS_SHOWN) : period;
+    const points = shown.map((r) => ({ x: r.session.startedAt, pr: isRec(r), badge: isRec(r) ? 'Record di peso' : null,
+      ...(reps ? { reps: r.work[0].reps, weight: r.work[0].weight ?? 0 } : m.point(r.work, ex)) }));
     let trend = null;
-    if (points.length >= 2) {
-      const a = points[0].y, b = points.at(-1).y;
-      const diff = b - a;
-      const pct = a ? Math.round((diff / a) * 100) : 0;
-      const sign = diff > 0 ? '+' : diff < 0 ? '−' : '±';
-      trend = `${sign}${(Math.round(Math.abs(diff) * 10 ** m.decimals) / 10 ** m.decimals).toLocaleString('it-CH')} kg (${sign}${Math.abs(pct)}%) dal ${new Date(points[0].x).toLocaleDateString('it-CH', { day: 'numeric', month: 'short' })}`;
+    if (!reps && points.length >= 2) {
+      const diff = points.at(-1).y - points[0].y, sign = diff > 0 ? '+' : diff < 0 ? '−' : '±';
+      const pct = points[0].y ? ` (${sign}${Math.abs(Math.round((diff / points[0].y) * 100))}%)` : '';
+      trend = `${sign}${(Math.round(Math.abs(diff) * 10 ** m.decimals) / 10 ** m.decimals).toLocaleString('it-CH')} kg${pct} dal ${dm(points[0].x)}`;
     }
-
-    const allWork = all.flatMap((r) => r.work);
-    const rmPool = isTB(ex) ? all.map((r) => r.work[0]) : allWork;
-    const best1rm = rmPool.length ? [...rmPool].sort((a, b) => e1rm(b) - e1rm(a))[0] : null;
-    const top = allWork.length ? heaviest(allWork) : null;
-
-    box.replaceChildren(
-      h('h2', null, 'Progressi'),
-      seg(Object.entries(METRICS).map(([value, x]) => ({ value, label: x.label })), chartMetric, (v) => { chartMetric = v; draw(); }),
+    box.replaceChildren(...[
       h('div', { class: 'card chart-card' },
-        h('div', { class: 'row', style: 'justify-content:flex-end;margin-bottom:6px' },
-          seg([{ value: '3m', label: '3M' }, { value: '6m', label: '6M' }, { value: '1a', label: '1A' }, { value: 'all', label: 'Tutto' }],
-            chartRange, (v) => { chartRange = v; draw(); }, 'mini')),
-        lineChart(points, { unit: m.unit, decimals: m.decimals }),
-        anyPr ? h('p', { class: 'small muted chart-legend' }, h('span', { class: 'legend-dot pr' }),
-          h('span', null, chartMetric === 'e1rm' ? 'Nuovo peso massimo (l\'1RM stimato può calare: con più peso si fanno meno ripetizioni)' : 'Nuovo peso massimo')) : null,
-        trend || points.length === 1
-          ? h('p', { style: 'margin:8px 2px 0;font-weight:600' }, trend ?? 'Una sola sessione finora: la linea parte dalla prossima.') : null,
-        h('p', { class: 'small muted', style: 'margin:6px 2px 0' }, m.help(ex))),
-      allWork.length ? h('div', { class: 'stats' },
-        h('div', { class: 'card' }, h('b', null, fmtW(Math.round(e1rm(best1rm) * 10) / 10)), h('span', null, '1RM stimato max')),
-        h('div', { class: 'card' }, h('b', null, `${top.reps}×${fmtW(top.weight)}`), h('span', null, 'serie più pesante')),
-        h('div', { class: 'card' }, h('b', null, all.length), h('span', null, 'sessioni'))) : null,
-    );
+        seg(Object.entries(METRICS).map(([value, x]) => ({ value, label: x.label })), chartMetric, (v) => { chartMetric = v; draw(); }, 'views'),
+        h('div', { class: 'row', style: 'justify-content:flex-end;margin-top:8px' },
+          seg([{ value: '3m', label: '3M' }, { value: '6m', label: '6M' }, { value: '1a', label: '1A' }, { value: 'all', label: 'Tutto' }], chartRange, (v) => { chartRange = v; draw(); }, 'mini')),
+        reps && points.length ? repsChart(points, { min: ex.repMin, max: ex.repMax }) : lineChart(points, { decimals: m.decimals }),
+        trend ? h('p', { class: 'trend' }, trend) : null,
+        h('p', { class: 'small muted foot' }, m.help(ex), shown.length < period.length ? ` Ultime ${REPS_SHOWN} sedute.` : ''),
+        points.some((p) => p.pr) ? h('p', { class: 'small muted chart-legend' }, h('span', { class: 'legend-dot pr' }), h('span', null, 'Record di peso')) : null),
+      h('div', { class: 'stats two' },
+        h('div', { class: 'card' }, h('b', null, fmtSet(best)), h('span', null, inRange.length ? 'più pesante nel range' : 'serie più pesante')),
+        h('div', { class: 'card' }, h('b', null, all.length), h('span', null, all.length === 1 ? 'seduta' : 'sedute')))].filter(Boolean));
   };
   draw();
   return box;
 }
 
-// ============================================================ Weekly sets per muscle
-
-function weekStart(ts) {
-  const d = new Date(ts);
-  d.setHours(0, 0, 0, 0);
-  d.setDate(d.getDate() - ((d.getDay() + 6) % 7));   // back to Monday
-  return d.getTime();
-}
-
-function viewMuscleVolume() {
-  const WEEKS = 5;   // this week + the 4 before
-  const starts = [weekStart(Date.now())];
-  for (let i = 1; i < WEEKS; i++) { const d = new Date(starts[0]); d.setDate(d.getDate() - 7 * i); starts.push(d.getTime()); }
-  const counts = new Map(MUSCLES.map(([k]) => [k, Array(WEEKS).fill(0)]));
-  for (const s of S.sets.values()) {
-    if (s.kind === 'warmup') continue;
-    const sess = S.sessions.get(s.sessionId);
-    if (!sess) continue;
-    const w = starts.findIndex((st) => sess.startedAt >= st);
-    if (w < 0) continue;
-    counts.get(muscleOf(S.exercises.get(s.exerciseId)))[w]++;
-  }
-  const rows = MUSCLES.map(([k, label]) => ({ k, label, c: counts.get(k) })).filter((r) => r.c.some(Boolean));
-  if (!rows.length) return [h('div', { class: 'empty-state' }, 'Nessuna serie nelle ultime 5 settimane.')];
-  const scale = Math.max(20, ...rows.flatMap((r) => r.c.slice(0, 2)));
-  const pctOf = (n) => `${Math.min(100, (n / scale) * 100).toFixed(1)}%`;
-  const avg = (c) => Math.round((c.slice(1).reduce((a, b) => a + b, 0) / (WEEKS - 1)) * 10) / 10;
-  const end = new Date(starts[0]); end.setDate(end.getDate() + 6);
-  const dm = (t) => new Date(t).toLocaleDateString('it-CH', { day: 'numeric', month: 'short' });
-  return [
-    h('p', { class: 'small muted', style: 'margin:0 2px 10px' }, `Serie di lavoro per muscolo · settimana ${dm(starts[0])} – ${dm(end)}, tutte le palestre.`),
-    h('ul', { class: 'list' }, rows.map((r) => h('li', null, h('div', { class: 'grow' },
-      h('div', { class: 'row between' }, h('b', null, r.label), h('span', { class: 'stat' }, h('b', null, r.c[0]), ' serie')),
-      h('div', { class: 'mbar' },
-        h('span', { class: 'mbar-range', style: `left:${pctOf(10)};width:calc(${pctOf(20)} - ${pctOf(10)})` }),
-        h('span', { class: 'mbar-fill', style: `width:${pctOf(r.c[0])}` }),
-        r.c[1] ? h('span', { class: 'mbar-prev', style: `left:${pctOf(r.c[1])}` }) : null),
-      h('div', { class: 'small muted' }, `settimana scorsa ${r.c[1]} · media 4 settimane ${fmtW(avg(r.c))}`))))),
-    h('p', { class: 'small muted chart-legend', style: 'margin-top:12px' },
-      h('span', { class: 'legend-swatch' }), h('span', null, 'Zona 10–20 serie: riferimento indicativo per la crescita muscolare.')),
-    h('p', { class: 'small muted chart-legend' },
-      h('span', { class: 'legend-tick' }), h('span', null, 'Settimana scorsa.')),
-    h('p', { class: 'small muted', style: 'margin:10px 2px 0' }, 'Il gruppo muscolare si cambia da «Modifica» sull\'esercizio (Impostazioni › Esercizi).'),
-  ];
-}
-
 // ============================================================ Settings
 
+// One line of a settings group: icon, title, value or short explanation, arrow.
+const setItem = (ic, title, { sub = null, value = null, onclick = null, tone = '' } = {}) => h('li', { class: onclick ? 'tap' : '', onclick },
+  h('span', { class: `set-ic ${tone}` }, icon(ic, 19)),
+  h('div', { class: 'grow' }, h('div', { class: 'ttl' }, title), sub ? h('div', { class: 'small muted' }, sub) : null),
+  value != null ? h('span', { class: 'set-val' }, value) : null,
+  onclick ? h('span', { class: 'set-next' }, icon('next', 16)) : null);
+
+// Small form with one text field, instead of the browser's prompt.
+function askName(title, value, onSave) {
+  sheet((close) => {
+    const input = h('input', { class: 'input', value, 'aria-label': title });
+    const save = async () => { const v = input.value.trim(); if (!v) return toast('Il nome non può essere vuoto'); close(); await onSave(v); };
+    input.addEventListener('keydown', (e) => { if (e.key === 'Enter') save(); });
+    setTimeout(() => input.focus(), 50);
+    return [h('h2', null, title), input, h('div', { class: 'actions' }, h('button', { class: 'btn', onclick: close }, 'Annulla'), h('button', { class: 'btn primary', onclick: save }, 'Salva'))];
+  });
+}
+
+function editGoals() {
+  const g = D.goals();
+  sheet((close) => {
+    const line = (label, key, step, lo, hi, unit) => {
+      const out = h('b', null, g[key]);
+      const move = (d) => { g[key] = Math.min(hi, Math.max(lo, g[key] + d)); out.textContent = g[key]; };
+      return h('div', { class: 'goal' }, h('span', { class: 'grow' }, label), h('button', { class: 'icon-btn', 'aria-label': `${label}: meno`, onclick: () => move(-step) }, '−'),
+        h('span', { class: 'goal-v', 'aria-live': 'polite' }, out, h('small', null, unit)), h('button', { class: 'icon-btn', 'aria-label': `${label}: più`, onclick: () => move(step) }, '+'));
+    };
+    return [h('h2', null, 'Obiettivi'), line('Sedute a settimana', 'week', 1, 1, 7, 'sedute'), line('Durata massima', 'minutes', 5, 20, 240, 'minuti'),
+      h('p', { class: 'small muted' }, 'Servono solo allo Storico, per dirti se sei in linea. Non cambiano le schede e restano nel backup.'),
+      h('div', { class: 'actions' }, h('button', { class: 'btn', onclick: close }, 'Annulla'),
+        h('button', { class: 'btn primary', onclick: async () => { await D.setGoals(g); close(); render({ keepScroll: true }); } }, 'Salva'))];
+  });
+}
+
+const backupOld = () => S.sessions.size > 0 && daysSince(S.meta.lastBackupAt) >= BACKUP_WARN_DAYS;
+
 function viewSettings() {
-  const gymId = currentGymId();
-  const last = S.meta.lastBackupAt;
   if (D.isEmpty()) return viewWelcome();
+  const last = S.meta.lastBackupAt, g = D.goals(), gyms = D.gyms();
+  const tone = !last ? 'bad' : backupOld() ? 'warn' : 'good';
+  const exs = [...S.exercises.values()].filter((e) => !e.archived).length;
   return [
     h('h1', null, 'Impostazioni'),
+    h('div', { class: 'card backup' },
+      h('div', { class: 'row' }, h('span', { class: `set-ic ${tone}` }, icon(tone === 'good' ? 'check' : 'shield', 19)),
+        h('div', { class: 'grow' }, h('div', { class: 'ttl' }, !last ? 'Nessun backup' : tone === 'warn' ? 'Backup da rifare' : 'Backup a posto'),
+          h('div', { class: 'small muted' }, last ? `Ultimo: ${fmtDate(last)} (${relDays(last)})` : 'I dati sono solo su questo telefono.'))),
+      h('button', { class: 'btn primary block', onclick: doBackup }, 'Backup ora')),
 
-    h('h3', null, 'Backup e dati'),
-    h('div', { class: 'card stack' },
-      h('div', { class: 'small muted' }, `Ultimo backup: ${last ? fmtDateLong(last) + ' (' + relDays(last) + ')' : 'mai'}`),
-      h('button', { class: 'btn primary block', onclick: doBackup }, 'Backup ora (file JSON)'),
-      h('button', { class: 'btn block', onclick: pickImportFile }, 'Importa / ripristina backup'),
-      h('button', { class: 'btn block', onclick: exportCsv }, 'Esporta serie in CSV'),
-      h('div', { class: 'small muted' }, `Memoria persistente: ${persisted === true ? 'attiva' : persisted === false ? 'non concessa dal browser' : 'non disponibile'}. ${S.sessions.size} sessioni, ${S.sets.size} serie.`)),
+    h('h3', null, 'Allenamento'),
+    h('ul', { class: 'list set-list' },
+      setItem('target', 'Obiettivi', { sub: `${plural(g.week, 'seduta', 'sedute')} a settimana, max ${g.minutes} min`, onclick: editGoals }),
+      setItem('sheet', 'Schede', { value: S.templates.size, onclick: () => go('#/impostazioni/schede') }),
+      setItem('allena', 'Esercizi', { value: exs, onclick: () => go('#/impostazioni/esercizi') }),
+      setItem('pin', 'Palestre', { value: gyms.length, onclick: () => go('#/impostazioni/palestre') })),
 
-    h('h3', null, 'Palestre'),
-    h('ul', { class: 'list' }, D.gyms().map((g) => h('li', { class: 'tap', onclick: async () => {
-      const name = prompt('Nome della palestra', g.name);
-      if (name && name.trim()) { await D.put('gyms', { ...g, name: name.trim() }); render({ keepScroll: true }); }
-    } }, h('span', { class: 'grow' }, g.name, g.id === gymId ? h('span', { class: 'pill', style: 'margin-left:8px' }, 'attuale') : null), h('span', { class: 'small muted' }, 'rinomina')))),
-    h('button', { class: 'btn ghost block', onclick: async () => {
-      const name = prompt('Nome della nuova palestra');
-      if (name && name.trim()) { await D.put('gyms', { id: uid(), name: name.trim(), order: D.gyms().length }); render({ keepScroll: true }); }
-    } }, '+ Aggiungi palestra'),
+    h('h3', null, 'Dati'),
+    h('ul', { class: 'list set-list' },
+      setItem('load', 'Importa o ripristina', { sub: 'Da un file di backup o del coach', onclick: pickImportFile }),
+      setItem('table', 'Esporta in CSV', { sub: 'Tutte le serie, per un foglio di calcolo', onclick: exportCsv }),
+      setItem('shield', persisted === true ? 'Memoria protetta' : 'Memoria non protetta', { tone: persisted === true ? '' : 'warn',
+        sub: persisted === true ? 'Il telefono non cancella i dati da solo. Il backup serve comunque.' : 'Il telefono potrebbe liberare spazio cancellando i dati: fai spesso il backup.' })),
 
-    h('h3', null, `Schede · ${S.gyms.get(gymId)?.name ?? ''}`),
-    gymSeg(),
-    h('ul', { class: 'list' }, D.templatesOf(gymId).map((t) => h('li', { class: 'tap', onclick: () => go(`#/impostazioni/scheda/${t.id}`) },
-      h('div', { class: 'grow' }, h('div', { style: 'font-weight:700' }, t.name), h('div', { class: 'small muted' }, `${t.items.length} esercizi`)), h('span', { class: 'chev' })))),
-    h('button', { class: 'btn ghost block', onclick: async () => {
-      const name = prompt('Nome della nuova scheda (es. Push A)');
-      if (!name || !name.trim()) return;
-      const t = { id: uid(), gymId, name: name.trim(), order: D.templatesOf(gymId).length, items: [] };
+    h('p', { class: 'small muted version' }, `Gym Log ${APP_VERSION} · ${S.sessions.size} sedute, ${S.sets.size} serie`),
+  ];
+}
+
+const settingsHead = (title) => [backBtn('Impostazioni', '#/impostazioni'), h('h1', null, title)];
+
+function viewTemplates() {
+  return [...settingsHead('Schede'), D.gyms().map((g) => [
+    h('h3', null, g.name),
+    h('ul', { class: 'list' }, D.templatesOf(g.id).map((t) => h('li', { class: 'tap', onclick: () => go(`#/impostazioni/scheda/${t.id}`) },
+      h('div', { class: 'grow' }, h('div', { class: 'ttl' }, t.name), h('div', { class: 'small muted' }, plural(t.items.length, 'esercizio', 'esercizi'))), h('span', { class: 'set-next' }, icon('next', 16)))),
+    h('li', { class: 'tap add', onclick: () => askName(`Nuova scheda · ${g.name}`, '', async (name) => {
+      const t = { id: uid(), gymId: g.id, name, order: D.templatesOf(g.id).length, items: [] };
       await D.put('templates', t);
       go(`#/impostazioni/scheda/${t.id}`);
-    } }, '+ Nuova scheda'),
+    }) }, '+ Nuova scheda')),
+  ])];
+}
 
-    h('h3', null, `Esercizi · ${S.gyms.get(gymId)?.name ?? ''}`),
-    h('ul', { class: 'list' }, byMuscle(D.exercisesOf(gymId)).flatMap(([k, list]) => [h('li', { class: 'list-head' }, MUSCLE_LABEL[k]),
-      ...list.map((e) => h('li', { class: 'tap', onclick: () => editExercise(e, { showArchive: true }) },
-        h('div', { class: 'grow' }, h('div', { style: 'font-weight:600' }, e.name),
-          h('div', { class: 'small muted' }, schemeLabel(e))), h('span', { class: 'chev' })))])),
-    h('button', { class: 'btn ghost block', onclick: () => pickExercise(gymId, { title: 'Nuovo esercizio' }, (id) => editExercise(S.exercises.get(id), { showArchive: true })) }, '+ Nuovo esercizio'),
-    D.exercisesOf(gymId, { archived: true }).length
-      ? h('p', { class: 'small muted' }, `${D.exercisesOf(gymId, { archived: true }).length} esercizi archiviati: li trovi in Storico › Esercizi.`) : null,
+function viewGyms() {
+  const current = currentGymId();
+  return [...settingsHead('Palestre'),
+    h('p', { class: 'small muted' }, 'Tocca una palestra per cambiarle nome. Schede ed esercizi restano separati.'),
+    h('ul', { class: 'list' }, D.gyms().map((g) => h('li', { class: 'tap', onclick: () => askName('Nome della palestra', g.name, async (name) => { await D.put('gyms', { ...g, name }); render({ keepScroll: true }); }) },
+      h('div', { class: 'grow' }, h('div', { class: 'ttl' }, g.name, g.id === current ? h('span', { class: 'pill' }, 'attuale') : null),
+        h('div', { class: 'small muted' }, `${plural(D.templatesOf(g.id).length, 'scheda', 'schede')} · ${plural(D.exercisesOf(g.id).length, 'esercizio', 'esercizi')}`)), h('span', { class: 'set-next' }, icon('next', 16)))),
+    h('li', { class: 'tap add', onclick: () => askName('Nuova palestra', '', async (name) => { await D.put('gyms', { id: uid(), name, order: D.gyms().length }); render({ keepScroll: true }); }) }, '+ Aggiungi palestra'))];
+}
 
-    h('p', { class: 'small muted', style: 'margin-top:28px;text-align:center' }, `Gym Log ${APP_VERSION}`),
-  ];
+function viewExerciseSettings() {
+  const gyms = D.gyms();
+  if (!S.gyms.has(setGym)) setGym = currentGymId();
+  const list = h('div');
+  const row = (e) => h('li', { class: 'tap', onclick: () => editExercise(e, { showArchive: true }) },
+    h('div', { class: 'grow' }, h('div', { class: 'ttl' }, e.name), h('div', { class: 'small muted' }, schemeLabel(e))), h('span', { class: 'set-next' }, icon('next', 16)));
+  const draw = () => {
+    const q = setQuery.trim().toLowerCase();
+    const of = (archived) => D.exercisesOf(setGym, { archived }).filter((e) => !q || e.name.toLowerCase().includes(q));
+    const arch = of(true), groups = byMuscle(of(false)).map(([k, exs]) => [h('h3', null, MUSCLE_LABEL[k]), h('ul', { class: 'list' }, exs.map(row))]).flat();
+    list.replaceChildren(...[...groups, arch.length ? h('details', { class: 'fold', open: !!q }, h('summary', null, 'Archiviati', h('span', { class: 'muted' }, arch.length), icon('chevron', 18)), h('ul', { class: 'list' }, arch.map(row))) : null,
+      !groups.length && !arch.length ? h('div', { class: 'empty-state' }, 'Nessun esercizio trovato.') : null].filter(Boolean));
+  };
+  draw();
+  return [...settingsHead('Esercizi'),
+    h('div', { class: 'search' }, icon('search', 18), h('input', { class: 'input', type: 'search', placeholder: 'Cerca un esercizio', 'aria-label': 'Cerca un esercizio', value: setQuery, oninput: (e) => { setQuery = e.target.value; draw(); } })),
+    gyms.length > 1 ? h('div', { style: 'margin:10px 0' }, seg(gyms.map((g) => ({ value: g.id, label: g.name })), setGym, (v) => { setGym = v; render({ keepScroll: true }); })) : null,
+    h('button', { class: 'btn ghost block', onclick: () => pickExercise(setGym, { title: 'Nuovo esercizio' }, (id) => { render({ keepScroll: true }); editExercise(S.exercises.get(id), { showArchive: true }); }) }, '+ Nuovo esercizio'),
+    list];
 }
 
 function viewTemplateEdit(id) {
@@ -1474,11 +1675,10 @@ function viewTemplateEdit(id) {
     save({ items: next });
   };
   return [
-    h('button', { class: 'btn ghost small', onclick: () => go('#/impostazioni') }, '‹ Impostazioni'),
+    backBtn('Schede', '#/impostazioni/schede'),
     h('div', { class: 'row between' }, h('h1', { class: 'grow' }, t.name),
       h('button', { class: 'btn small', onclick: () => {
-        const name = prompt('Nome della scheda', t.name);
-        if (name && name.trim()) save({ name: name.trim() });
+        askName('Nome della scheda', t.name, (name) => save({ name }));
       } }, 'Rinomina')),
     h('p', { class: 'small muted' }, `${S.gyms.get(t.gymId)?.name ?? ''} · tocca «facoltativo» per cambiarlo. Le modifiche non toccano lo storico.`),
     items.length ? h('ul', { class: 'list' }, items.map((it, i) => h('li', null,
@@ -1498,7 +1698,7 @@ function viewTemplateEdit(id) {
     h('button', { class: 'btn danger block', style: 'margin-top:24px', onclick: async () => {
       if (!confirm(`Eliminare la scheda «${t.name}»? Sessioni ed esercizi restano nello storico.`)) return;
       await D.del('templates', id);
-      go('#/impostazioni');
+      go('#/impostazioni/schede');
     } }, 'Elimina scheda'),
   ];
 }
@@ -1616,7 +1816,8 @@ async function init() {
   try {
     if (navigator.storage?.persist) persisted = (await navigator.storage.persisted()) || (await navigator.storage.persist());
   } catch { persisted = null; }
-  window.addEventListener('hashchange', () => render());
+  history.scrollRestoration = 'manual';   // handled by navigate()
+  window.addEventListener('hashchange', navigate);
   if (S.meta.activeSessionId && !S.sessions.has(S.meta.activeSessionId)) await D.write([{ store: 'meta', del: 'activeSessionId' }]);
   // Computer and iPad open on the overview; the phone, or a running session, on the log as always.
   if (/^(#\/?)?$/.test(location.hash) && isWide() && !activeSession()) history.replaceState(null, '', '#/panoramica');
@@ -1624,6 +1825,11 @@ async function init() {
   render();
   askForgotten();
   registerServiceWorker();
+}
+
+for (const a of document.querySelectorAll('#tabbar a')) {
+  a.append(h('span', { class: 'tab-ic' }, icon(a.dataset.tab === 'home' ? 'allena' : a.dataset.tab, 26)), h('span', { class: 'tab-lbl', 'aria-hidden': 'true' }, a.getAttribute('aria-label')));
+  a.addEventListener('click', (e) => { if (a.getAttribute('href') === location.hash) { e.preventDefault(); window.scrollTo({ top: 0, behavior: 'smooth' }); } });
 }
 
 init();

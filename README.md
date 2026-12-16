@@ -32,7 +32,9 @@ Nessun server e nessun account: i dati restano nel telefono (IndexedDB) e si sal
 | `js/app.js` | schermate e logica |
 | `js/db.js` | IndexedDB, query, backup/import/CSV |
 | `js/overview.js` | Panoramica per computer e iPad: sola lettura, da un file di backup |
-| `js/overview-data.js` | calcoli della Panoramica |
+| `js/overview-data.js` | calcoli comuni a Storico e Panoramica: muscoli, settimane, durata, andamento |
+| `js/history-data.js` | calcoli dello Storico: record, confronto con la volta prima, settimane |
+| `js/chart.js`, `js/icons.js` | grafici e icone in SVG |
 | `js/util.js` | funzioni di supporto |
 | `sw.js` | service worker per l'uso offline |
 
@@ -42,6 +44,8 @@ Nessun server e nessun account: i dati restano nel telefono (IndexedDB) e si sal
 { "app": "gymlog", "schema": 1, "exportedAt": "…",
   "data": { "gyms": [], "exercises": [], "templates": [], "sessions": [], "sets": [] } }
 ```
+
+Dalla 1.8.0 c'è anche il campo facoltativo `settings.goals` (`week`: sedute a settimana, `minutes`: durata massima). I file senza questo campo restano validi.
 
 Ogni serie: `{ id, sessionId, exerciseId, kind: "warmup" | "work", weight, reps, note, ts }`.
 Lo storico è legato all'esercizio, non alla scheda: rinominare esercizi o cambiare le schede non lo altera.
