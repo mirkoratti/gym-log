@@ -7,7 +7,7 @@ import { analyse, kindOf } from './overview-data.js';
 import { indexSets, sessionRows, byWeek } from './history-data.js';
 
 const { S } = D;
-export const APP_VERSION = '1.8.0';
+export const APP_VERSION = '1.8.1';
 const app = document.getElementById('app');
 const BACKUP_WARN_DAYS = 7;
 const DEFAULT_EX = { repMin: 6, repMax: 8, increment: 2.5 };
@@ -201,7 +201,8 @@ function suggestFor(ex, lastSets, todaySets = [], prevSets = []) {
     ? { kind: 'work', weight: low, reps: Math.min(max, Math.max(min, s.reps)), action: 'down' } : straightStep(s, min, max, inc));
 
   if (!isTB(ex)) {
-    return lastSets.map((s) => (s.kind === 'warmup' ? warm(s) : { ...step(s), role: null, from: s }));
+    const plan = lastSets.map((s) => (s.kind === 'warmup' ? warm(s) : { ...step(s), role: null, from: s }));
+    return easeToday(plan, todaySets.filter((s) => s.kind !== 'warmup'), min, max, inc);
   }
 
   const lastWork = lastSets.filter((s) => s.kind !== 'warmup');
@@ -230,18 +231,44 @@ function suggestFor(ex, lastSets, todaySets = [], prevSets = []) {
   return plan;
 }
 
-// Index in the plan of the set to do next.
-function nextIndex(ex, sugg, today) {
-  if (!sugg || !isTB(ex)) return today.length;
-  const planned = sugg.filter((p) => p.kind === 'warmup').length;
-  const work = today.filter((s) => s.kind !== 'warmup').length;
-  return work === 0 ? Math.min(today.length, planned) : planned + work;
+// Straight sets: once a set of today stops at the minimum of the range or below, the sets still to do are
+// not heavier than about 10% less, in whole increments. When one increment would already cut more than 25%
+// the plan stays as it is. After that a set well inside the range at a higher weight lifts the limit again.
+function easeToday(plan, todayWork, min, max, inc) {
+  let cap = Infinity, after = null;
+  for (const s of todayWork) {
+    if (!(s.weight > 0)) continue;
+    if (s.reps <= min) {
+      const w = r2(s.weight - Math.max(1, Math.round((s.weight * 0.1) / inc)) * inc);
+      if (w >= s.weight * 0.75 && w < cap) { cap = w; after = s; }
+    } else if (cap < Infinity && (s.weight > cap || s.reps < max)) cap = s.weight;
+  }
+  if (cap === Infinity) return plan;
+  let k = -1;
+  return plan.map((p) => (p.kind === 'warmup' || ++k < todayWork.length || p.weight <= cap || sameW(p.weight, cap)
+    ? p : { ...p, weight: cap, reps: min, action: 'down', after }));
 }
 
+// Index in the plan of the set to do next. Warm-up and working sets are counted separately, so a warm-up
+// added or skipped today does not shift the rest. plan: the suggestions, or the sets of last time.
+// kind: 'work' when the warm-ups still planned are being skipped.
+function nextIndex(plan, today, kind = null) {
+  const work = today.filter((s) => s.kind !== 'warmup').length;
+  const at = (want) => plan.map((p, i) => ((p.kind === 'warmup') === want ? i : -1)).filter((i) => i >= 0);
+  const workAt = at(false);
+  if (!work && kind !== 'work') {
+    const warmAt = at(true).filter((i) => !workAt.length || i < workAt[0]);
+    if (today.length < warmAt.length) return warmAt[today.length];
+  }
+  return workAt[work] ?? plan.length;
+}
+
+// Done when the planned working sets are done: warm-ups never count.
 function isDone(ex, sugg, today, lastSets) {
-  if (sugg && isTB(ex)) return today.filter((s) => s.kind !== 'warmup').length >= 1 + backoffOf(ex).sets;
-  const planned = sugg ? sugg.length : lastSets.length;
-  return planned > 0 && today.length >= planned;
+  const work = (sets) => sets.filter((s) => s.kind !== 'warmup').length;
+  if (sugg && isTB(ex)) return work(today) >= 1 + backoffOf(ex).sets;
+  const plan = sugg ?? lastSets;
+  return work(plan) ? work(today) >= work(plan) : plan.length > 0 && today.length >= plan.length;
 }
 
 function suggestionSummaryTB(ex, sugg) {
@@ -277,6 +304,11 @@ function suggestionSummary(ex, sugg) {
   const n = (a) => work.filter((x) => x.action === a).length;
   const max = ex.repMax, min = ex.repMin ?? ex.repMax, inc = fmtW(ex.increment || DEFAULT_EX.increment);
   const range = `range ${min}–${max} rip`;
+  const eased = work.find((x) => x.after);
+  if (eased) {
+    const s = eased.after;
+    return { icon: '↓', title: `Scala il peso: ${fmtW(eased.weight)} kg`, text: `Hai appena fatto ${s.reps} × ${fmtW(s.weight)} kg, ${s.reps < min ? 'sotto il' : 'al'} minimo di ${min} (${range}): per le prossime serie prova ${fmtW(eased.weight)} kg.` };
+  }
   if (n('down')) {
     const w = fmtW(work.find((x) => x.action === 'down').weight);
     return { icon: '↓', title: `Scala il peso: ${w} kg`, text: `La prima serie è rimasta sotto le ${min} ripetizioni per due sedute di fila (${range}): scendi a ${w} kg e riparti da ${min}.` };
@@ -638,9 +670,9 @@ document.addEventListener('visibilitychange', () => { if (!document.hidden) askF
 
 // ============================================================ Session
 
-function prefill(sess, ex, today, last, sugg) {
+function prefill(ex, today, last, sugg, kind = null) {
   const n = today.length;
-  const ni = nextIndex(ex, sugg, today);
+  const ni = nextIndex(sugg ?? last?.sets ?? [], today, kind);
   if (sugg && sugg[ni]) {
     const s = sugg[ni];
     // Different suggested weight (higher or lower): keep last time's weight/reps as the default and offer the
@@ -650,8 +682,8 @@ function prefill(sess, ex, today, last, sugg) {
     }
     return { kind: s.kind, weight: s.weight, reps: s.reps };
   }
-  if (!isTB(ex) && last && last.sets[n]) {
-    const s = last.sets[n];
+  if (!isTB(ex) && last?.sets[ni]) {
+    const s = last.sets[ni];
     return { kind: s.kind, weight: s.weight, reps: s.reps };
   }
   if (n) {
@@ -686,12 +718,25 @@ function viewSession() {
   const [last, prev] = D.historyOf(ex.id, sess.id);
   const sugg = suggestFor(ex, last?.sets, today, prev?.sets);
   const key = `${sess.id}|${ex.id}|${today.length}`;
-  if (!draft || draft.key !== key) draft = { key, ...prefill(sess, ex, today, last, sugg) };
+  if (!draft || draft.key !== key) draft = { key, ...prefill(ex, today, last, sugg) };
+  // Switching between warm-up and working set loads the set planned for that kind, unless the values were changed by hand.
+  const auto = draft.auto ??= { weight: draft.weight, reps: draft.reps };
+  const switchKind = (kind) => {
+    if (kind === draft.kind) return;
+    const touched = draft.weight !== auto.weight || draft.reps !== auto.reps;
+    const p = prefill(ex, today, last, sugg, kind);
+    draft = !touched && p.kind === kind ? { key, ...p } : { ...draft, kind };
+    render({ keepScroll: true });
+  };
 
   const lastSets = last?.sets ?? [];
   const done = isDone(ex, sugg, today, lastSets);
-  const target = done ? -1 : nextIndex(ex, sugg, today);
+  const target = done ? -1 : nextIndex(sugg ?? lastSets, today, draft.kind);
   const todayRoles = rolesOf(ex, today);
+  // Straight sets: the hint is about the sets still to do, not the ones already done today.
+  const workDone = workSets(today).length;
+  let k = 0;
+  const left = isTB(ex) ? sugg : sugg?.filter((p) => p.kind === 'warmup' || k++ >= workDone);
 
   const content = [
     head,
@@ -700,7 +745,7 @@ function viewSession() {
       h('span', null, ex.name), h('span', { class: 'ex-chev' }, icon('chevron', 22))),
     ex.setupNote ? h('button', { class: 'note-chip setup', onclick: () => editExercise(ex) }, '⚙︎ ', ex.setupNote) : null,
     ex.nextNote ? h('button', { class: 'note-chip next', onclick: () => editExercise(ex) }, '→ ', ex.nextNote) : null,
-    !done ? progressCard(ex, sugg, { collapsible: true }) : null,
+    !done ? progressCard(ex, left, { collapsible: true }) : null,
     h('h3', null, last ? `Ultima volta · ${fmtDate(last.session.startedAt)}` : 'Ultima volta'),
     lastSets.length
       ? h('ul', { class: 'sets' }, planRows(ex, sugg, lastSets, target))
@@ -711,10 +756,10 @@ function viewSession() {
       : h('div', { class: 'sets' }, h('div', { class: 'empty' }, 'Nessuna serie ancora.')),
   ];
 
-  return [...content, sessionPanel(sess, idx, ex, today, done)];
+  return [...content, sessionPanel(sess, idx, ex, today, done, switchKind)];
 }
 
-function sessionPanel(sess, idx, ex, today, done) {
+function sessionPanel(sess, idx, ex, today, done, switchKind) {
   const inc = ex.increment || DEFAULT_EX.increment;
   const wInput = h('input', {
     type: 'text', inputmode: 'decimal', value: draft.weight == null ? '' : fmtW(draft.weight), placeholder: '0',
@@ -749,18 +794,19 @@ function sessionPanel(sess, idx, ex, today, done) {
     if (field === 'weight') syncUp();
   };
   const isLast = idx >= sess.items.length - 1;
-  const move = async (d) => {
-    const n = idx + d;
+  const goTo = async (n) => {
     if (n < 0 || n >= sess.items.length) return;
     await D.put('sessions', { ...sess, cur: n });
     render();
   };
+  const move = (d) => goTo(idx + d);
+  const next = nextTodo(sess, idx);
 
   return h('div', { class: 'panel' }, h('div', { class: 'panel-inner' },
     h('div', { class: 'nav' },
       h('button', { class: 'btn', disabled: idx === 0, 'aria-label': 'Esercizio precedente', onclick: () => move(-1) }, '‹'),
       seg([{ value: 'warmup', label: 'Avv.', cls: 'warm' }, { value: 'work', label: 'Lavoro', cls: 'work' }],
-        draft.kind, (v) => { draft.kind = v; render({ keepScroll: true }); }, 'kind'),
+        draft.kind, switchKind, 'kind'),
       h('button', { class: 'btn', disabled: isLast, 'aria-label': 'Esercizio successivo', onclick: () => move(1) }, '›')),
     h('div', { class: 'stepper' },
       h('button', { onclick: () => step('weight', -inc, wInput), 'aria-label': `meno ${inc} kg` }, '−'),
@@ -771,14 +817,31 @@ function sessionPanel(sess, idx, ex, today, done) {
       h('div', { class: 'field' }, rInput, h('span', { class: 'unit' }, 'rip')),
       h('button', { onclick: () => step('reps', 1, rInput), 'aria-label': 'più una ripetizione' }, '+')),
     done ? [
-      h('button', { class: 'log-btn secondary', onclick: () => logSet(sess, ex) }, `+ Serie extra (${today.length + 1})`),
-      isLast
-        ? h('button', { class: 'log-btn', onclick: () => openFinish(sess) }, 'Termina allenamento ✓')
-        : h('button', { class: 'log-btn next', onclick: () => move(1) },
-          h('span', { class: 'next-label' }, sess.items[idx + 1].optional ? 'Prossimo · facoltativo' : 'Prossimo esercizio'), h('span', { class: 'next-name' }, exName(sess.items[idx + 1].exerciseId), ' ›')),
-    ] : h('button', { class: 'log-btn', onclick: () => logSet(sess, ex) }, `✓ Registra serie ${today.length + 1}`),
+      h('button', { class: 'log-btn secondary', onclick: once(() => logSet(sess, ex)) }, `+ Serie extra (${today.length + 1})`),
+      next < 0
+        ? h('button', { class: 'log-btn', onclick: once(() => openFinish(sess)) }, 'Termina allenamento ✓')
+        : h('button', { class: 'log-btn next', onclick: once(() => goTo(next)) },
+          h('span', { class: 'next-label' }, sess.items[next].optional ? 'Prossimo · facoltativo' : next < idx ? 'Ancora da fare' : 'Prossimo esercizio'), h('span', { class: 'next-name' }, exName(sess.items[next].exerciseId), ' ›')),
+    ] : h('button', { class: 'log-btn', onclick: once(() => logSet(sess, ex)) }, `✓ Registra serie ${today.length + 1}`),
   ));
 }
+
+// The exercise to propose next: the first one without working sets after this one, then, from the top of the
+// list, the ones skipped on the way (a machine was taken). Skipped optional ones are not proposed again. -1 = none left.
+function nextTodo(sess, idx) {
+  const todo = (it) => !D.setsOf(sess.id, it.exerciseId).some((s) => s.kind !== 'warmup');
+  const after = sess.items.findIndex((it, i) => i > idx && todo(it));
+  return after >= 0 ? after : sess.items.findIndex((it, i) => i < idx && !it.optional && todo(it));
+}
+
+// The big button changes meaning as soon as a set is saved: a second tap within this time is the same tap twice.
+const TAP_GAP = 600;
+let tapBusy = false, tapAt = 0;
+const once = (fn) => async () => {
+  if (tapBusy || performance.now() - tapAt < TAP_GAP) return;
+  tapBusy = true;
+  try { await fn(); } finally { tapBusy = false; tapAt = performance.now(); }
+};
 
 async function logSet(sess, ex) {
   const reps = Math.round(draft.reps ?? 0);
@@ -787,7 +850,7 @@ async function logSet(sess, ex) {
     id: uid(), sessionId: sess.id, exerciseId: ex.id, kind: draft.kind,
     weight: draft.weight ?? 0, reps, note: '', ts: Date.now(),
   };
-  await D.put('sets', set);
+  try { await D.put('sets', set); } catch { return toast('Non salvata, riprova', null, 5000); }   // the values stay in the fields
   draft = null;
   timerMode = 'rest';
   render({ keepScroll: true });
